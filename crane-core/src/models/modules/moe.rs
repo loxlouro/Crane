@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MIT
 
+#[cfg(test)]
+use super::expert_heatmap::ExpertHeatmap;
+use super::expert_heatmap::SharedExpertHeatmap;
 use crate::device::{format_budget, query_gpu_memory};
 use crate::models::hunyuan_dense::modeling::Gguf;
 use crate::ops::linear::LinearLayer;
@@ -348,6 +351,10 @@ pub struct SparseMoeBlock {
     /// Packed i-quant (or k-quant) experts run by expert id on the
     /// device; when set, `experts` is empty. See [`PackedIQuantExperts`].
     iquant_experts: Option<PackedIQuantExperts>,
+    /// Optional shared expert-activation recorder. `None` (the default)
+    /// keeps routing instrumentation entirely off the hot path; when a model
+    /// loader attaches one, routing is recorded without changing the output.
+    heatmap: Option<SharedExpertHeatmap>,
 }
 
 /// Every expert's gate, up and down projections kept in their packed
@@ -514,9 +521,90 @@ impl SparseMoeBlock {
             routing: Mutex::new(MoeRouting::new()),
             shared_expert,
             iquant_experts: None,
+            heatmap: None,
         };
         block.log_dispatch_decision();
         Ok(block)
+    }
+
+    /// Build a block whose experts are packed k-quant `QTensor`s, with routing
+    /// supplied by the caller through [`Self::forward_with_routing`]. Used by
+    /// model loaders that keep their own scorer (Inkling2's sigmoid router).
+    ///
+    /// `gate_weight` is `(num_experts, hidden)` and is only needed for the
+    /// built-in router; callers that supply routing may pass any F32 matrix of
+    /// that shape.
+    pub(crate) fn new_packed(
+        layer_idx: usize,
+        gate_weight: Tensor,
+        packed_gate_up_exps: Arc<QTensor>,
+        packed_down_exps: Arc<QTensor>,
+        num_experts: usize,
+        num_experts_per_tok: usize,
+        expert_device: &Device,
+    ) -> Result<Self> {
+        let gate_weight = gate_weight.to_dtype(DType::F32)?;
+        if gate_weight.rank() != 2 || gate_weight.dim(0)? != num_experts {
+            candle_core::bail!(
+                "packed MoE gate weight must be ({num_experts}, hidden), got {:?}",
+                gate_weight.dims()
+            );
+        }
+        Ok(Self {
+            layer_idx,
+            gate: LinearLayer::Standard(Linear::new(gate_weight, None)),
+            experts: Vec::new(),
+            num_experts_per_tok,
+            norm_topk_prob: false,
+            expert_device: expert_device.clone(),
+            packed_gate_up_exps: Some(packed_gate_up_exps),
+            packed_down_exps: Some(packed_down_exps),
+            routing: Mutex::new(MoeRouting::new()),
+            shared_expert: None,
+            iquant_experts: None,
+            heatmap: None,
+        })
+    }
+
+    /// Attach a shared routing heatmap (as built by
+    /// [`ExpertHeatmap::from_env`](super::expert_heatmap::ExpertHeatmap::from_env)
+    /// when `CRANE_MOE_HEATMAP` is set). Recording
+    /// is a no-op until a recorder is attached, so the default path pays no
+    /// extra host sync.
+    pub fn set_heatmap(&mut self, heatmap: SharedExpertHeatmap) {
+        self.heatmap = Some(heatmap);
+    }
+
+    /// Detach the recorder, e.g. for a shutdown dump to
+    /// `CRANE_MOE_HEATMAP_OUT`.
+    pub fn take_heatmap(&mut self) -> Option<SharedExpertHeatmap> {
+        self.heatmap.take()
+    }
+
+    /// Record this block's routing into the attached heatmap. Only reads the
+    /// routing tensors: a recording failure is logged and never fails the
+    /// forward pass, so observability cannot change the model's output.
+    fn record_heatmap(&self, topk_ids: &Tensor, topk_weights: &Tensor) {
+        let Some(heatmap) = &self.heatmap else {
+            return;
+        };
+        let Ok(top_k) = topk_ids.dim(1) else {
+            return;
+        };
+        let recorded = (|| -> anyhow::Result<()> {
+            let ids = topk_ids.flatten_all()?.to_vec1::<u32>()?;
+            let weights = topk_weights.flatten_all()?.to_vec1::<f32>()?;
+            let mut heatmap = heatmap
+                .lock()
+                .map_err(|_| anyhow::anyhow!("MoE heatmap mutex poisoned"))?;
+            heatmap.record_topk(self.layer_idx, &ids, &weights, top_k)
+        })();
+        if let Err(err) = recorded {
+            log::warn!(
+                "MoE heatmap: failed to record layer {}: {err}",
+                self.layer_idx
+            );
+        }
     }
 
     /// Experts stored stacked, as newer HF exports do: `gate_up_proj`
@@ -610,6 +698,7 @@ impl SparseMoeBlock {
             routing: Mutex::new(MoeRouting::new()),
             shared_expert,
             iquant_experts,
+            heatmap: None,
         };
         block.fold_shared_gate_into_router()?;
         block.log_dispatch_decision();
@@ -2696,14 +2785,7 @@ impl SparseMoeBlock {
         Ok(())
     }
 
-    /// The routed experts' output; when the router also computes the shared
-    /// expert's gate (see [`Self::fold_shared_gate_into_router`]), that
-    /// logit is stored in `shared_gate_logit`.
-    fn routed_forward(
-        &self,
-        xs: &Tensor,
-        shared_gate_logit: &mut Option<Tensor>,
-    ) -> Result<Tensor> {
+    fn flatten_input(xs: &Tensor) -> Result<(Tensor, Tensor, DType, Vec<usize>)> {
         let original_dims = xs.dims().to_vec();
         let Some(&hidden_size) = original_dims.last() else {
             candle_core::bail!("SparseMoeBlock input must have at least one dimension");
@@ -2714,6 +2796,18 @@ impl SparseMoeBlock {
             let xs_f32 = xs_flat.to_dtype(DType::F32)?;
             Ok((xs_flat, xs_f32))
         })?;
+        Ok((xs_flat, xs_f32, original_dtype, original_dims))
+    }
+
+    /// The routed experts' output; when the router also computes the shared
+    /// expert's gate (see [`Self::fold_shared_gate_into_router`]), that
+    /// logit is stored in `shared_gate_logit`.
+    fn routed_forward(
+        &self,
+        xs: &Tensor,
+        shared_gate_logit: &mut Option<Tensor>,
+    ) -> Result<Tensor> {
+        let (xs_flat, xs_f32, original_dtype, original_dims) = Self::flatten_input(xs)?;
 
         let (topk_ids, topk_weights) =
             prof::timed(Span::MoeRouter, || -> Result<(Tensor, Tensor)> {
@@ -2734,6 +2828,75 @@ impl SparseMoeBlock {
                 )
             })?;
 
+        self.record_heatmap(&topk_ids, &topk_weights);
+        self.dispatch_routed(
+            xs_flat,
+            xs_f32,
+            &topk_ids,
+            &topk_weights,
+            original_dtype,
+            original_dims,
+        )
+    }
+
+    /// Run the routed experts with routing computed by the caller instead of
+    /// this block's built-in softmax router. `topk_ids`/`topk_weights` must
+    /// both be `(num_tokens, top_k)`; the supplied weights are used verbatim,
+    /// so models with a scale or a different scorer (e.g. Inkling2's sigmoid
+    /// router) keep control of the math.
+    ///
+    /// The shared expert, if any, is not applied here: its gate logit comes
+    /// from the built-in router. Use [`Module::forward`] for that path.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the routing tensors do not match the flattened
+    /// token count or have different top-k widths, or if dispatch fails.
+    pub fn forward_with_routing(
+        &self,
+        xs: &Tensor,
+        topk_ids: &Tensor,
+        topk_weights: &Tensor,
+    ) -> Result<Tensor> {
+        let (xs_flat, xs_f32, original_dtype, original_dims) = Self::flatten_input(xs)?;
+        let tokens = xs_flat.dim(0)?;
+        for (name, routing) in [("topk_ids", topk_ids), ("topk_weights", topk_weights)] {
+            if routing.rank() != 2 || routing.dim(0)? != tokens {
+                candle_core::bail!(
+                    "{name} must have shape ({tokens}, top_k), got {:?}",
+                    routing.dims()
+                );
+            }
+        }
+        if topk_ids.dim(1)? != topk_weights.dim(1)? {
+            candle_core::bail!(
+                "topk_ids and topk_weights have different top_k: {} vs {}",
+                topk_ids.dim(1)?,
+                topk_weights.dim(1)?
+            );
+        }
+        self.record_heatmap(topk_ids, topk_weights);
+        self.dispatch_routed(
+            xs_flat,
+            xs_f32,
+            topk_ids,
+            topk_weights,
+            original_dtype,
+            original_dims,
+        )
+    }
+
+    /// Dispatch the routed experts for already-computed routing. Shared by
+    /// [`Module::forward`] and [`Self::forward_with_routing`].
+    fn dispatch_routed(
+        &self,
+        xs_flat: Tensor,
+        xs_f32: Tensor,
+        topk_ids: &Tensor,
+        topk_weights: &Tensor,
+        original_dtype: DType,
+        original_dims: Vec<usize>,
+    ) -> Result<Tensor> {
         if let Some(packed) = &self.iquant_experts {
             return prof::timed(Span::MoeFused, || {
                 packed
@@ -4142,6 +4305,7 @@ mod tests {
             routing: Mutex::new(MoeRouting::new()),
             shared_expert: None,
             iquant_experts: None,
+            heatmap: None,
         }
     }
 
@@ -5921,6 +6085,7 @@ mod tests {
         let router_bytes: Vec<u8> = router.iter().flat_map(|v| v.to_le_bytes()).collect();
         let ggml_id = |ty: IQuantType| match ty {
             IQuantType::Iq2S => 22,
+            IQuantType::Iq2Xs => 17,
             IQuantType::Iq3Xxs => 18,
             _ => 42,
         };
@@ -6016,5 +6181,168 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    fn heatmap_test_block(
+        layer_idx: usize,
+        n_experts: usize,
+        top_k: usize,
+        hidden: usize,
+        inter: usize,
+    ) -> SparseMoeBlock {
+        let gate_data: Vec<f32> = (0..n_experts * hidden)
+            .map(|i| (i as f32 + 1.0) * 0.1)
+            .collect();
+        let expert_data: Vec<(Vec<f32>, Vec<f32>, Vec<f32>)> = (0..n_experts)
+            .map(|e| {
+                (
+                    (0..inter * hidden)
+                        .map(|i| ((i + e) as f32 + 1.0) * 0.01)
+                        .collect(),
+                    (0..inter * hidden)
+                        .map(|i| ((i + e) as f32 + 1.0) * 0.02)
+                        .collect(),
+                    (0..hidden * inter)
+                        .map(|i| ((i + e) as f32 + 1.0) * 0.03)
+                        .collect(),
+                )
+            })
+            .collect();
+        let mut block = make_packed_sparse_moe(
+            hidden,
+            inter,
+            n_experts,
+            top_k,
+            false,
+            gate_data,
+            &expert_data,
+        );
+        block.layer_idx = layer_idx;
+        block
+    }
+
+    fn heatmap_test_routing() -> (Tensor, Tensor) {
+        let ids =
+            Tensor::from_vec(vec![0u32, 1, 1, 2, 2, 3], (3, 2), &Device::Cpu).expect("topk_ids");
+        let weights = Tensor::from_vec(vec![4.0f32, 4.0, 3.0, 5.0, 2.0, 6.0], (3, 2), &Device::Cpu)
+            .expect("topk_weights");
+        (ids, weights)
+    }
+
+    #[test]
+    fn heatmap_records_explicit_routing_without_changing_output() {
+        let (hidden, inter, n_experts, top_k) = (4, 4, 4, 2);
+        let mut block = heatmap_test_block(0, n_experts, top_k, hidden, inter);
+        let plain = heatmap_test_block(0, n_experts, top_k, hidden, inter);
+        let heatmap = Arc::new(Mutex::new(ExpertHeatmap::new(1, n_experts)));
+        block.set_heatmap(heatmap.clone());
+
+        let x = Tensor::from_vec(vec![0.5f32; 3 * hidden], (3, hidden), &Device::Cpu).unwrap();
+        let (ids, weights) = heatmap_test_routing();
+        let got = block
+            .forward_with_routing(&x, &ids, &weights)
+            .expect("forward_with_routing with heatmap");
+        let want = plain
+            .forward_with_routing(&x, &ids, &weights)
+            .expect("forward_with_routing without heatmap");
+        assert_eq!(
+            got.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+            want.flatten_all().unwrap().to_vec1::<f32>().unwrap()
+        );
+
+        let recorded = heatmap.lock().unwrap();
+        assert_eq!(recorded.total_tokens, 3);
+        assert_eq!(recorded.layers[0].routed_tokens, 3);
+        assert_eq!(
+            recorded.layers[0]
+                .experts
+                .iter()
+                .map(|e| e.hits)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 2, 1]
+        );
+        let sums: Vec<f64> = recorded.layers[0]
+            .experts
+            .iter()
+            .map(|e| e.weight_sum)
+            .collect();
+        for (got, want) in sums.iter().zip([4.0, 7.0, 7.0, 6.0].iter()) {
+            assert!((got - want).abs() < 1e-9, "weights {sums:?}");
+        }
+        assert_eq!(sums.iter().sum::<f64>(), 24.0);
+    }
+
+    #[test]
+    fn heatmap_records_builtin_router_into_shared_layers() {
+        let (hidden, inter, n_experts, top_k, tokens) = (4, 4, 4, 2, 5);
+        let heatmap = Arc::new(Mutex::new(ExpertHeatmap::new(2, n_experts)));
+        let mut first = heatmap_test_block(0, n_experts, top_k, hidden, inter);
+        let mut second = heatmap_test_block(1, n_experts, top_k, hidden, inter);
+        first.set_heatmap(heatmap.clone());
+        second.set_heatmap(heatmap.clone());
+
+        let x = Tensor::from_vec(
+            (0..tokens * hidden)
+                .map(|i| ((i as f32 + 1.0) * 0.07).sin())
+                .collect(),
+            (tokens, hidden),
+            &Device::Cpu,
+        )
+        .unwrap();
+        first.forward(&x).expect("layer 0 forward");
+        second.forward(&x).expect("layer 1 forward");
+
+        let recorded = heatmap.lock().unwrap();
+        assert_eq!(recorded.total_tokens, 2 * tokens as u64);
+        assert_eq!(recorded.layers[0].routed_tokens, tokens as u64);
+        assert_eq!(recorded.layers[1].routed_tokens, tokens as u64);
+        let hits: u64 = recorded
+            .layers
+            .iter()
+            .flat_map(|layer| layer.experts.iter())
+            .map(|expert| expert.hits)
+            .sum();
+        assert_eq!(hits, (2 * tokens * top_k) as u64);
+        assert!(recorded.summary(4).iter().all(|row| row.hit_rate > 0.0));
+    }
+
+    #[test]
+    fn heatmap_recording_errors_do_not_break_inference() {
+        let (hidden, inter, n_experts, top_k) = (4, 4, 4, 2);
+        let mut block = heatmap_test_block(0, n_experts, top_k, hidden, inter);
+        let plain = heatmap_test_block(0, n_experts, top_k, hidden, inter);
+        let undersized = Arc::new(Mutex::new(ExpertHeatmap::new(1, 2)));
+        block.set_heatmap(undersized.clone());
+
+        let x = Tensor::from_vec(vec![0.25f32; 3 * hidden], (3, hidden), &Device::Cpu).unwrap();
+        let (ids, weights) = heatmap_test_routing();
+        let got = block
+            .forward_with_routing(&x, &ids, &weights)
+            .expect("forward must not fail on a bad heatmap");
+        let want = plain
+            .forward_with_routing(&x, &ids, &weights)
+            .expect("plain forward");
+        assert_eq!(
+            got.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+            want.flatten_all().unwrap().to_vec1::<f32>().unwrap()
+        );
+        assert_eq!(undersized.lock().unwrap().total_tokens, 0);
+    }
+
+    #[test]
+    fn take_heatmap_detaches_recording() {
+        let (hidden, inter, n_experts, top_k) = (4, 4, 4, 2);
+        let mut block = heatmap_test_block(0, n_experts, top_k, hidden, inter);
+        let heatmap = Arc::new(Mutex::new(ExpertHeatmap::new(1, n_experts)));
+        block.set_heatmap(heatmap.clone());
+        let x = Tensor::from_vec(vec![0.5f32; 3 * hidden], (3, hidden), &Device::Cpu).unwrap();
+        let (ids, weights) = heatmap_test_routing();
+        block.forward_with_routing(&x, &ids, &weights).unwrap();
+        assert_eq!(heatmap.lock().unwrap().total_tokens, 3);
+
+        let detached = block.take_heatmap().expect("attached heatmap");
+        assert_eq!(Arc::strong_count(&detached), 2);
+        block.forward_with_routing(&x, &ids, &weights).unwrap();
+        assert_eq!(heatmap.lock().unwrap().total_tokens, 3);
     }
 }

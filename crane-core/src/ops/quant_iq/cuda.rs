@@ -301,6 +301,7 @@ fn type_tag(ty: IQuantType) -> &'static str {
         IQuantType::Iq4Nl => "iq4_nl",
         IQuantType::Iq4Xs => "iq4_xs",
         IQuantType::Iq2S => "iq2_s",
+        IQuantType::Iq2Xs => "iq2_xs",
         IQuantType::Iq3Xxs => "iq3_xxs",
         IQuantType::Iq3S => "iq3_s",
         IQuantType::Q2_0 => "q2_0",

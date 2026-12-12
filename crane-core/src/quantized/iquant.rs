@@ -26,7 +26,7 @@ use candle_core::quantized::{GgmlDType, QStorage, QTensor};
 use candle_core::{DType, Device, Result, Tensor, bail};
 use half::f16;
 
-use super::iquant_grids::{IQ2S_GRID, IQ3S_GRID, IQ3XXS_GRID};
+use super::iquant_grids::{IQ2S_GRID, IQ2XS_GRID, IQ3S_GRID, IQ3XXS_GRID};
 use crate::utils::DeviceExt;
 
 /// Super-block size shared by the k-quants and `IQ4_XS`.
@@ -48,6 +48,10 @@ pub enum IQuantType {
     /// ggml type 23: 256-value super-blocks, `f16` scale, eight 6-bit
     /// sub-block scales and 128 bytes of 4-bit indices.
     Iq4Xs,
+    /// ggml type 17: 256-value super-blocks, `f16` scale, 9-bit indices into
+    /// `IQ2XS_GRID` (8 values each), a 7-bit sign table and two 4-bit
+    /// sub-block scales per 32 values.
+    Iq2Xs,
     /// ggml type 22: 256-value super-blocks, `f16` scale, 10-bit indices into
     /// `IQ2S_GRID` (8 values each), explicit sign bytes and eight pairs of
     /// 4-bit sub-block scales.
@@ -78,6 +82,7 @@ impl IQuantType {
     /// Map a ggml type id to a decodable i-quant, if this module supports it.
     pub fn from_ggml_type_id(id: u32) -> Option<Self> {
         match id {
+            17 => Some(Self::Iq2Xs),
             18 => Some(Self::Iq3Xxs),
             20 => Some(Self::Iq4Nl),
             21 => Some(Self::Iq3S),
@@ -105,6 +110,7 @@ impl IQuantType {
         match self {
             Self::Iq4Nl => "IQ4_NL",
             Self::Iq4Xs => "IQ4_XS",
+            Self::Iq2Xs => "IQ2_XS",
             Self::Iq2S => "IQ2_S",
             Self::Iq3Xxs => "IQ3_XXS",
             Self::Iq3S => "IQ3_S",
@@ -120,6 +126,10 @@ impl IQuantType {
     /// `ROCm` run every type. Anything else is re-quantized.
     #[must_use]
     pub fn has_native_kernel(self, device: &Device) -> bool {
+        if matches!(self, Self::Iq2Xs) {
+            // Native CUDA kernel is wired; other backends still use CPU dequant/requant.
+            return cfg!(feature = "cuda") && device.is_cuda();
+        }
         (cfg!(feature = "sycl") && device.is_sycl())
             || (cfg!(feature = "cuda") && device.is_cuda())
             || (cfg!(feature = "metal") && device.is_metal())
@@ -143,6 +153,7 @@ impl IQuantType {
             Self::Iq4Nl => QK4_NL,
             Self::Q2_0 => QK2_0,
             Self::Iq4Xs
+            | Self::Iq2Xs
             | Self::Iq2S
             | Self::Iq3Xxs
             | Self::Iq3S
@@ -157,6 +168,7 @@ impl IQuantType {
         match self {
             Self::Iq4Nl => 2 + QK4_NL / 2,
             Self::Iq4Xs => 2 + 2 + QK_K / 64 + QK_K / 2,
+            Self::Iq2Xs => 2 + QK_K / 8 * 2 + QK_K / 32,
             Self::Iq2S => 2 + QK_K / 4 + QK_K / 16,
             Self::Iq3Xxs => 2 + 3 * QK_K / 8,
             Self::Iq3S => 2 + 13 * QK_K / 32 + QK_K / 64,
@@ -176,6 +188,7 @@ impl IQuantType {
         match self {
             Self::Iq4Nl => dequantize_iq4_nl(blocks, out),
             Self::Iq4Xs => dequantize_iq4_xs(blocks, out),
+            Self::Iq2Xs => dequantize_iq2_xs(blocks, out),
             Self::Iq2S => dequantize_iq2_s(blocks, out),
             Self::Iq3Xxs => dequantize_iq3_xxs(blocks, out),
             Self::Iq3S => dequantize_iq3_s(blocks, out),
@@ -282,6 +295,49 @@ fn signed(value: f32, signs: u8, j: usize) -> f32 {
 fn ksigns(bits7: u32) -> u8 {
     let bits = (bits7 & 127) as u8;
     bits | (((bits.count_ones() & 1) as u8) << 7)
+}
+
+/// `ksigns_iq2xs`: seven explicit sign bits plus an eighth that makes the
+/// number of negatives even (table from ggml-common.h).
+const KSIGNS_IQ2XS: [u8; 128] = [
+      0, 129, 130,   3, 132,   5,   6, 135, 136,   9,  10, 139,  12, 141, 142,  15,
+    144,  17,  18, 147,  20, 149, 150,  23,  24, 153, 154,  27, 156,  29,  30, 159,
+    160,  33,  34, 163,  36, 165, 166,  39,  40, 169, 170,  43, 172,  45,  46, 175,
+     48, 177, 178,  51, 180,  53,  54, 183, 184,  57,  58, 187,  60, 189, 190,  63,
+    192,  65,  66, 195,  68, 197, 198,  71,  72, 201, 202,  75, 204,  77,  78, 207,
+     80, 209, 210,  83, 212,  85,  86, 215, 216,  89,  90, 219,  92, 221, 222,  95,
+     96, 225, 226,  99, 228, 101, 102, 231, 232, 105, 106, 235, 108, 237, 238, 111,
+    240, 113, 114, 243, 116, 245, 246, 119, 120, 249, 250, 123, 252, 125, 126, 255,
+];
+
+fn dequantize_iq2_xs(blocks: &[u8], out: &mut [f32]) {
+    let block_bytes = IQuantType::Iq2Xs.block_bytes();
+    for (block, y) in blocks
+        .chunks_exact(block_bytes)
+        .zip(out.chunks_exact_mut(QK_K))
+    {
+        let d = block_scale(block);
+        let qs = &block[2..2 + QK_K / 4]; // 32 u16 values = 64 bytes
+        let scales = &block[2 + QK_K / 4..2 + QK_K / 4 + QK_K / 32];
+        for ib in 0..QK_K / 32 {
+            let db = [
+                d * (0.5 + f32::from(scales[ib] & 0xf)) * 0.25,
+                d * (0.5 + f32::from(scales[ib] >> 4)) * 0.25,
+            ];
+            for l in 0..4 {
+                let q = u16::from_le_bytes([
+                    qs[8 * ib + 2 * l],
+                    qs[8 * ib + 2 * l + 1],
+                ]);
+                let entry = IQ2XS_GRID[usize::from(q & 511)];
+                let sign = KSIGNS_IQ2XS[usize::from(q >> 9)];
+                let y = &mut y[32 * ib + 8 * l..32 * ib + 8 * (l + 1)];
+                for (j, v) in y.iter_mut().enumerate() {
+                    *v = signed(db[l / 2] * grid_byte(entry, j), sign, j);
+                }
+            }
+        }
+    }
 }
 
 fn dequantize_iq2_s(blocks: &[u8], out: &mut [f32]) {

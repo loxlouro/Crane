@@ -44,12 +44,15 @@ use candle_nn::{Linear, RmsNorm, VarBuilder, linear_no_bias};
 use serde::Deserialize;
 use std::io::{Read, Seek};
 
-use crate::device::{DeviceAssignment, format_budget, greedy_fit_layers, query_gpu_memory};
+use crate::device::{DeviceAssignment, format_budget, query_gpu_memory};
 use crate::models::modules::embedding::EmbeddingLayer;
 use crate::models::modules::flash_attn::dispatch_flash_attn;
 use crate::models::modules::kv_cache;
 use crate::models::modules::moe::{
     MlpOrMoe, MoeConfig, SparseMoeBlock, offload_reservation_bytes_for,
+};
+use crate::models::modules::moe_placement::{
+    MoePlacementConfig, load_heatmap, select_resident_layers,
 };
 use crate::models::modules::rotary::RotaryEmbedding;
 use crate::quantized::gguf_metadata::GgufMetadata;
@@ -1355,10 +1358,19 @@ impl Qwen3Model {
             format_budget(moe_offload_reservation),
         );
 
-        let promoted: std::collections::HashSet<usize> = greedy_fit_layers(&layer_costs, available)
-            .into_iter()
-            .filter(|&i| is_moe_layer[i])
-            .collect();
+        let placement = MoePlacementConfig::from_env();
+        let heatmap = match load_heatmap(placement.heatmap_path.as_deref()) {
+            Ok(heatmap) => heatmap,
+            Err(e) => {
+                log::warn!("Could not load MoE placement heatmap, using budget policy: {e}");
+                None
+            },
+        };
+        let promoted: std::collections::HashSet<usize> =
+            select_resident_layers(placement.policy, &layer_costs, available, heatmap.as_ref())
+                .into_iter()
+                .filter(|&i| is_moe_layer[i])
+                .collect();
         log::debug!(
             "Attempting promotion of {} of {total_moe_layers} MoE layers to {gpu_location:?}: {:?}",
             promoted.len(),

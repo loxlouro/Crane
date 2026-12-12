@@ -1,11 +1,15 @@
 // pub mod conn_ve_llm;
 pub mod attention;
 pub mod embedding;
+pub mod expert_heatmap;
 pub mod ffn;
 pub mod flash_attn;
 pub(crate) mod kv_cache;
 pub mod mel;
 pub mod moe;
+pub mod moe_lru;
+pub mod moe_placement;
+pub mod moe_residency;
 pub mod rotary;
 pub mod siglip2;
 pub mod transformer;

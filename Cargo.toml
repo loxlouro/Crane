@@ -54,3 +54,7 @@ candle-transformers-rocm = { package = "candle-transformers", git = "https://git
 
 tokenizers = { version = "0.23", default-features = false, features = ["onig"] }
 fst = "0.4"
+
+
+[patch.crates-io]
+cudarc = { path = "C:/Users/loxlo/AppData/Local/Temp/opencode/cudarc-0.19.10-patched" }

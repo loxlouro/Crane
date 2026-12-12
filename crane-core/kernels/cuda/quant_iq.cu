@@ -40,7 +40,7 @@ using namespace crane_iq;
 
 enum {
     IQ4_NL = 0, IQ4_XS = 1, IQ2_S = 2, IQ3_XXS = 3, IQ3_S = 4, Q2_0 = 5,
-    Q4_K = 6, Q5_K = 7, Q6_K = 8,
+    Q4_K = 6, Q5_K = 7, Q6_K = 8, IQ2_XS = 9,
 };
 
 template <int TY> __device__ __forceinline__ int block_values() {
@@ -51,6 +51,7 @@ template <int TY> __device__ __forceinline__ int block_bytes() {
     case IQ4_NL: return 2 + 16;
     case IQ4_XS: return 2 + 2 + QK_K / 64 + QK_K / 2;
     case IQ2_S: return 2 + QK_K / 4 + QK_K / 16;
+    case IQ2_XS: return 2 + QK_K / 4 + QK_K / 32;
     case IQ3_XXS: return 2 + 3 * QK_K / 8;
     case IQ3_S: return 2 + 13 * QK_K / 32 + QK_K / 64;
     case Q4_K: return 2 + 2 + 12 + QK_K / 2;
@@ -129,6 +130,24 @@ template <int TY> __device__ __forceinline__ void decode32(const uint8_t * row, 
                 const int idx = qs[4 * ib + l] | ((int(qh[ib]) << (8 - 2 * l)) & 0x300);
                 const uint64_t g = iq2s_grid[idx];
                 const uint32_t s = signs[4 * ib + l];
+                const float db = l < 2 ? db0 : db1;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    w[8 * l + j] = signed_val(db * grid_byte(g, j), s, j);
+                }
+            }
+        } else if (TY == IQ2_XS) {
+            const uint8_t * qs = blk + 2;
+            const uint8_t * scales = blk + 2 + QK_K / 4;
+            const uint8_t sc = scales[ib];
+            const float db0 = d * (0.5f + float(sc & 0xf)) * 0.25f;
+            const float db1 = d * (0.5f + float(sc >> 4)) * 0.25f;
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const uint16_t q = uint16_t(qs[8 * ib + 2 * l])
+                    | (uint16_t(qs[8 * ib + 2 * l + 1]) << 8);
+                const uint64_t g = iq2xs_grid[q & 511];
+                const uint32_t s = ksigns(q >> 9);
                 const float db = l < 2 ? db0 : db1;
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
@@ -305,6 +324,7 @@ __device__ __forceinline__ void iq_dequant_impl(
     IQ_KERNELS(IQ4_NL, iq4_nl, T, TNAME)     \
     IQ_KERNELS(IQ4_XS, iq4_xs, T, TNAME)     \
     IQ_KERNELS(IQ2_S, iq2_s, T, TNAME)       \
+    IQ_KERNELS(IQ2_XS, iq2_xs, T, TNAME)     \
     IQ_KERNELS(IQ3_XXS, iq3_xxs, T, TNAME)   \
     IQ_KERNELS(IQ3_S, iq3_s, T, TNAME)       \
     IQ_KERNELS(Q2_0, q2_0, T, TNAME)         \

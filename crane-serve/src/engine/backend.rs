@@ -765,6 +765,65 @@ impl ModelBackend for Qwen4ExpBackend {
 }
 
 // ─────────────────────────────────────────────────────────────
+//  Inkling 2 Backend
+// ─────────────────────────────────────────────────────────────
+
+pub struct Inkling2Backend {
+    pub model: crane_core::models::inkling2::TextModel,
+}
+
+impl Inkling2Backend {
+    /// `model_path` is an `inkling2_loop` GGUF. Config, tokenizer and the
+    /// per-visit cache layout come from its metadata; no multi-GB tensor I/O
+    /// happens until the forward math lands.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the GGUF cannot be read or has no usable tokenizer.
+    pub fn new(model_path: &str, device: &Device) -> Result<Self> {
+        let model =
+            crane_core::models::inkling2::TextModel::from_gguf_file(Path::new(model_path), device)?;
+        Ok(Self { model })
+    }
+}
+
+impl ModelBackend for Inkling2Backend {
+    fn forward_step(&mut self, input_ids: &[u32], _start_pos: usize) -> Result<Tensor> {
+        self.model.forward_step(input_ids).map_err(Into::into)
+    }
+
+    fn clear_kv_cache(&mut self) -> Result<()> {
+        self.model.reset().map_err(Into::into)
+    }
+
+    fn num_layers(&self) -> usize {
+        self.model.inner.config().num_hidden_layers
+    }
+
+    fn max_position_embeddings(&self) -> Option<usize> {
+        Some(self.model.inner.config().max_position_embeddings)
+    }
+
+    fn device(&self) -> &Device {
+        self.model.inner.device()
+    }
+
+    fn dtype(&self) -> DType {
+        self.model.inner.dtype()
+    }
+
+    fn tokenizer(&self) -> &tokenizers::Tokenizer {
+        &self.model.tokenizer
+    }
+
+    fn eos_token_id(&self) -> Vec<u32> {
+        self.model.eos_token_ids().to_vec()
+    }
+
+    fn warmup(&mut self) {}
+}
+
+// ─────────────────────────────────────────────────────────────
 //  Qwen 3 Backend
 // ─────────────────────────────────────────────────────────────
 

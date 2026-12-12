@@ -133,6 +133,15 @@ pub struct Args {
     /// `--gpu-memory-limit`. Only affects Qwen3 `MoE` checkpoints.
     #[arg(long, help_heading = "Memory")]
     pub offload_experts: bool,
+    /// How to pick resident `MoE` expert layers under `--gpu-memory-limit`:
+    /// `budget` (default, earliest layers first) or `heatmap` (highest routed
+    /// weight first). Overrides `CRANE_MOE_PLACEMENT`.
+    #[arg(long, env = "CRANE_MOE_PLACEMENT", help_heading = "Memory")]
+    pub moe_placement: Option<String>,
+    /// Path to an exported expert heatmap JSON used by
+    /// `--moe-placement heatmap`. Overrides `CRANE_MOE_HEATMAP_PATH`.
+    #[arg(long, env = "CRANE_MOE_HEATMAP_PATH", help_heading = "Memory")]
+    pub moe_heatmap_path: Option<String>,
     /// MiniCPM-o duplex only: load the LLM tower from a standalone
     /// quantized GGUF file (e.g. a llama.cpp-style Qwen3 conversion like
     /// `MiniCPM-o-4_5-Q8_0.gguf`) instead of the checkpoint's own bf16
@@ -1094,6 +1103,23 @@ pub async fn run(mut args: Args) -> Result<()> {
             "--context {ctx} resolved to max_seq_len={}",
             args.max_seq_len
         );
+    }
+
+    if let Some(ref policy) = args.moe_placement {
+        unsafe {
+            std::env::set_var(
+                crane_core::models::modules::moe_placement::PLACEMENT_ENV,
+                policy,
+            );
+        }
+    }
+    if let Some(ref path) = args.moe_heatmap_path {
+        unsafe {
+            std::env::set_var(
+                crane_core::models::modules::moe_placement::HEATMAP_PATH_ENV,
+                path,
+            );
+        }
     }
 
     let device = if args.cpu {
@@ -2368,6 +2394,21 @@ mod auth_config_tests {
 
         let absent = Args::parse_from(["crane-serve", "-m", "x"]);
         assert!(absent.api_key.is_empty());
+    }
+
+    #[test]
+    fn moe_placement_flags_parse() {
+        let args = Args::parse_from([
+            "crane-serve",
+            "-m",
+            "x",
+            "--moe-placement",
+            "heatmap",
+            "--moe-heatmap-path",
+            "heat.json",
+        ]);
+        assert_eq!(args.moe_placement.as_deref(), Some("heatmap"));
+        assert_eq!(args.moe_heatmap_path.as_deref(), Some("heat.json"));
     }
 }
 

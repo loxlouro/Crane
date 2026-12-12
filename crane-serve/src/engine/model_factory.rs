@@ -12,8 +12,8 @@ use serde::Deserialize;
 use std::path::Path;
 
 use super::backend::{
-    ExpertPromotionPolicy, Gemma4Backend, HunyuanBackend, Minicpm5Backend, ModelBackend,
-    Qwen3_5Backend, Qwen3Backend, Qwen4ExpBackend, Qwen25Backend,
+    ExpertPromotionPolicy, Gemma4Backend, HunyuanBackend, Inkling2Backend, Minicpm5Backend,
+    ModelBackend, Qwen3_5Backend, Qwen3Backend, Qwen4ExpBackend, Qwen25Backend,
 };
 use crate::chat_template::{AutoChatTemplate, ChatTemplateProcessor, HunyuanChatTemplate};
 
@@ -28,6 +28,8 @@ pub enum ModelType {
     Gemma4,
     Gemma4VL,
     HunyuanDense,
+    /// ThinkingMachines Inkling-2-Mini (`inkling2_loop`, MoE + loop transformer); GGUF only.
+    Inkling2,
     Minicpm5,
     MinicpmV46,
     MiniCpmODuplex,
@@ -56,6 +58,9 @@ impl ModelType {
             "gemma4" | "gemma-4" | "gemma4_e2b" => Self::Gemma4,
             "gemma4_vl" | "gemma4-vl" | "gemma4vl" => Self::Gemma4VL,
             "hunyuan" | "hunyuan_dense" | "hunyuandense" => Self::HunyuanDense,
+            "inkling2" | "inkling2_loop" | "inkling-2" | "inkling2_mini" | "inkling-2-mini" => {
+                Self::Inkling2
+            },
             // Bare "minicpm" is aliased to MiniCPM5 for now, since it's the
             // only OpenBMB family member Crane supports; re-scope this once
             // MiniCPM-o/MiniCPM-V land as their own `ModelType`s.
@@ -100,6 +105,7 @@ impl ModelType {
             Self::Gemma4 => "gemma4",
             Self::Gemma4VL => "gemma4_vl",
             Self::HunyuanDense => "hunyuan",
+            Self::Inkling2 => "inkling2_loop",
             Self::Minicpm5 => "minicpm5",
             Self::MinicpmV46 => "minicpmv4_6",
             Self::MiniCpmODuplex => "minicpmo_duplex",
@@ -256,6 +262,7 @@ pub fn detect_model_type(model_path: &str) -> ModelType {
                     };
                 },
                 "qwen4_exp" | "qwen4_exp_text" => return ModelType::Qwen4Exp,
+                "inkling2_loop" | "inkling2_loop_text" => return ModelType::Inkling2,
                 "minicpmv4_6" | "minicpmv4.6" | "minicpmv4_7" | "minicpmv4.7" => {
                     return ModelType::MinicpmV46;
                 },
@@ -294,6 +301,9 @@ pub fn detect_model_type(model_path: &str) -> ModelType {
                 }
                 if a.contains("qwen4exp") || a.contains("qwen4_exp") {
                     return ModelType::Qwen4Exp;
+                }
+                if a.contains("inkling2loop") || a.contains("inkling2_loop") {
+                    return ModelType::Inkling2;
                 }
                 if a.contains("qwen3ttsforconditional") || a.contains("qwen3_tts") {
                     return ModelType::Qwen3TTS;
@@ -366,6 +376,8 @@ pub fn detect_model_type(model_path: &str) -> ModelType {
         ModelType::VoxCpm2
     } else if path_lower.contains("kugelaudio") {
         ModelType::KugelAudio
+    } else if path_lower.contains("inkling2") || path_lower.contains("inkling-2") {
+        ModelType::Inkling2
     } else if path_lower.contains("paddleocr") {
         ModelType::PaddleOcrVl
     } else if path_lower.contains("gemma4") || path_lower.contains("gemma-4") {
@@ -526,6 +538,7 @@ fn detect_from_gguf_header(path: &Path) -> Option<ModelType> {
         },
         "qwen3" | "qwen3moe" => Some(ModelType::Qwen3),
         "qwen4exp" => Some(ModelType::Qwen4Exp),
+        "inkling2_loop" => Some(ModelType::Inkling2),
         "qwen2" => Some(ModelType::Qwen25),
         a if a.starts_with("hunyuan") => Some(ModelType::HunyuanDense),
         // Deliberately specific (not bare "llama") — MiniCPM5 GGUF
@@ -672,6 +685,12 @@ pub fn create_backend(
                 anyhow::bail!("qwen4_exp is only supported from GGUF (pass the first shard)");
             }
             Ok(Box::new(Qwen4ExpBackend::new(model_path, device)?))
+        },
+        ModelType::Inkling2 => {
+            if format == ModelFormat::Safetensors {
+                anyhow::bail!("inkling2_loop is only supported from GGUF");
+            }
+            Ok(Box::new(Inkling2Backend::new(model_path, device)?))
         },
         ModelType::PaddleOcrVl => {
             anyhow::bail!(
@@ -932,6 +951,85 @@ mod tests {
     fn detect_prism_ternary_gguf_from_extended_header() {
         let path = std::env::var("CRANE_TERNARY_GGUF").expect("set CRANE_TERNARY_GGUF");
         assert_eq!(detect_model_type(&path), ModelType::Qwen3_5);
+    }
+
+    // ── Inkling2 registration ──
+
+    #[test]
+    fn model_type_from_str_inkling2_variants() {
+        for s in [
+            "inkling2",
+            "inkling2_loop",
+            "inkling-2",
+            "inkling2_mini",
+            "INKLING2_LOOP",
+        ] {
+            assert_eq!(ModelType::from_str(s), ModelType::Inkling2, "{s}");
+        }
+        assert_eq!(ModelType::Inkling2.display_name(), "inkling2_loop");
+        assert!(!ModelType::Inkling2.is_vlm());
+        assert!(!ModelType::Inkling2.is_tts());
+        assert!(!ModelType::Inkling2.is_asr());
+        assert!(!ModelType::Inkling2.is_duplex());
+    }
+
+    #[test]
+    fn detect_from_config_json_inkling2_model_type() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        std::fs::write(&config, r#"{"model_type": "inkling2_loop"}"#).unwrap();
+        assert_eq!(
+            detect_model_type(dir.path().to_str().unwrap()),
+            ModelType::Inkling2
+        );
+        std::fs::write(&config, r#"{"model_type": "inkling2_loop_text"}"#).unwrap();
+        assert_eq!(
+            detect_model_type(dir.path().to_str().unwrap()),
+            ModelType::Inkling2
+        );
+    }
+
+    #[test]
+    fn detect_from_config_json_architectures_inkling2() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        std::fs::write(
+            &config,
+            r#"{"architectures": ["Inkling2LoopForConditionalGeneration"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            detect_model_type(dir.path().to_str().unwrap()),
+            ModelType::Inkling2
+        );
+    }
+
+    #[test]
+    fn detect_path_heuristic_inkling2() {
+        assert_eq!(
+            detect_model_type("/models/inkling2_loop/Inkling-2-Mini-UD-Q4_K_M.gguf"),
+            ModelType::Inkling2
+        );
+    }
+
+    #[test]
+    fn create_backend_rejects_inkling2_safetensors() {
+        let devices = DeviceAssignment::uniform(&Device::Cpu);
+        let err = create_backend(
+            ModelType::Inkling2,
+            "/tmp/inkling2-not-used.gguf",
+            &devices,
+            &DType::F32,
+            ModelFormat::Safetensors,
+            None,
+            None,
+        )
+        .err()
+        .expect("inkling2 is GGUF-only");
+        assert!(
+            err.to_string().contains("only supported from GGUF"),
+            "{err}"
+        );
     }
 
     // ── ModelType::from_str ──

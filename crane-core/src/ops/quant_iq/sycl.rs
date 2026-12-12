@@ -56,6 +56,7 @@ fn type_tag(ty: IQuantType) -> i32 {
         IQuantType::Iq4Nl => 0,
         IQuantType::Iq4Xs => 1,
         IQuantType::Iq2S => 2,
+        IQuantType::Iq2Xs => 2,
         IQuantType::Iq3Xxs => 3,
         IQuantType::Iq3S => 4,
         IQuantType::Q2_0 => 5,
