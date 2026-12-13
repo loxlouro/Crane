@@ -369,6 +369,9 @@ impl InferenceEngine {
         // worker threads instead of rayon's ambient global pool.
         let device = self.model.device().clone();
         device.with_context(|| {
+            self.model.warmup();
+            self.clear_kv_cache_best_effort("post-warmup");
+            info!("Model warmed up");
             loop {
                 self.drain_requests();
                 self.check_cancelled();

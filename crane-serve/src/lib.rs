@@ -1862,9 +1862,8 @@ pub async fn run(mut args: Args) -> Result<()> {
             resolved_type.display_name(),
             format
         );
-        // Install candle's affinity-pinned rayon pool so warmup's forward passes run on warm threads.
-        device.with_context(|| backend.warmup());
-        info!("Model warmed up");
+        // Warmup runs on the engine thread (inside InferenceEngine::run) so CUDA
+        // context / cuBLAS state is created and used on the same thread.
         let tokenizer = backend.tokenizer().clone();
         let eos_token_id = backend.eos_token_id();
         let chat_template =
