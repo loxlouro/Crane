@@ -494,6 +494,76 @@ impl ModelBackend for Qwen25Backend {
 }
 
 // ─────────────────────────────────────────────────────────────
+//  Nanbeige Backend
+// ─────────────────────────────────────────────────────────────
+
+pub struct NanbeigeBackend {
+    pub model: crane_core::models::nanbeige::Model,
+    dtype: DType,
+}
+
+impl NanbeigeBackend {
+    /// # Errors
+    ///
+    /// Returns an error if the model fails to load from `model_path`.
+    pub fn new(model_path: &str, device: &Device, dtype: &DType) -> Result<Self> {
+        let model = crane_core::models::nanbeige::Model::new(model_path, device, dtype)?;
+        Ok(Self {
+            model,
+            dtype: *dtype,
+        })
+    }
+}
+
+impl ModelBackend for NanbeigeBackend {
+    fn forward_step(&mut self, input_ids: &[u32], start_pos: usize) -> Result<Tensor> {
+        self.model
+            .forward_step(input_ids, start_pos)
+            .map_err(Into::into)
+    }
+
+    fn clear_kv_cache(&mut self) -> Result<()> {
+        self.model.clear_kv_cache();
+        Ok(())
+    }
+
+    fn num_layers(&self) -> usize {
+        0 // KV swap not supported; vector is unused
+    }
+
+    fn max_position_embeddings(&self) -> Option<usize> {
+        Some(self.model.max_position_embeddings())
+    }
+
+    fn device(&self) -> &Device {
+        &self.model.device
+    }
+
+    fn dtype(&self) -> DType {
+        self.dtype
+    }
+
+    fn tokenizer(&self) -> &tokenizers::Tokenizer {
+        &self.model.tokenizer.tokenizer
+    }
+
+    fn eos_token_id(&self) -> Vec<u32> {
+        // Prefer tokenizer-known eos; Nanbeige config uses 166101 (<|im_end|>).
+        let tok = &self.model.tokenizer.tokenizer;
+        for name in ["<|im_end|>", "</s>", "<|endoftext|>"] {
+            if let Some(id) = tok.token_to_id(name) {
+                return vec![id];
+            }
+        }
+        vec![166101]
+    }
+
+    fn warmup(&mut self) {
+        self.model.warmup();
+    }
+}
+
+// ─────────────────────────────────────────────────────────────
 //  MiniCPM5 Backend
 // ─────────────────────────────────────────────────────────────
 

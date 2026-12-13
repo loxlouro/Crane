@@ -24,6 +24,7 @@ pub mod paddleocr_v6;
 pub mod paddleocr_vl;
 pub mod sam3;
 pub mod depthanything3;
+pub mod nanbeige;
 pub mod qwen25;
 pub mod qwen25_vit;
 pub mod qwen3;

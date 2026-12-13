@@ -1160,7 +1160,7 @@ pub async fn run(mut args: Args) -> Result<()> {
         warn!(
             input = %args.model_type,
             "Unrecognized --model-type, falling back to auto-detect. Known values: auto, \
-             gemma4, gemma4_vl, hunyuan, minicpm5, minicpmv46, minicpmo, qwen25, qwen3, \
+             gemma4, gemma4_vl, hunyuan, minicpm5, minicpmv46, minicpmo, nanbeige, qwen25, qwen3, \
              qwen3_5, qwen3_5_vl, qwen3_tts, voxtral_tts, kokoro, voxcpm2, paddleocr_vl, \
              qwen3_asr"
         );

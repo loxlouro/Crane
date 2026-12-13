@@ -26,7 +26,7 @@ use candle_core::quantized::{GgmlDType, QStorage, QTensor};
 use candle_core::{DType, Device, Result, Tensor, bail};
 use half::f16;
 
-use super::iquant_grids::{IQ2S_GRID, IQ2XS_GRID, IQ3S_GRID, IQ3XXS_GRID};
+use super::iquant_grids::{IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID};
 use crate::utils::DeviceExt;
 
 /// Super-block size shared by the k-quants and `IQ4_XS`.
@@ -35,6 +35,12 @@ const QK_K: usize = 256;
 const QK4_NL: usize = 32;
 /// Block size of `Q2_0`.
 const QK2_0: usize = 64;
+/// Block size of `NVFP4`.
+const QK_NVFP4: usize = 64;
+/// Sub-block size of `NVFP4`.
+const QK_NVFP4_SUB: usize = 16;
+/// Delta used by `IQ1_S` / `IQ1_M` grid values.
+const IQ1S_DELTA: f32 = 0.125;
 
 /// The non-linear 4-bit codebook shared by `IQ4_NL` and `IQ4_XS`.
 const KVALUES_IQ4NL: [i8; 16] = [
@@ -48,6 +54,12 @@ pub enum IQuantType {
     /// ggml type 23: 256-value super-blocks, `f16` scale, eight 6-bit
     /// sub-block scales and 128 bytes of 4-bit indices.
     Iq4Xs,
+    /// ggml type 16: 256-value super-blocks, `f16` scale, 8-bit indices into
+    /// `IQ2XXS_GRID` (8 values each), a 7-bit sign table and a 4-bit per-32 scale.
+    Iq2Xxs,
+    /// ggml type 19: 256-value super-blocks, `f16` scale, 11-bit indices into
+    /// `IQ1S_GRID` (8 values each), a 3-bit per-32 scale and a delta sign.
+    Iq1S,
     /// ggml type 17: 256-value super-blocks, `f16` scale, 9-bit indices into
     /// `IQ2XS_GRID` (8 values each), a 7-bit sign table and two 4-bit
     /// sub-block scales per 32 values.
@@ -76,18 +88,24 @@ pub enum IQuantType {
     /// then high bit pairs), sixteen `i8` sub-block scales and a trailing
     /// `f16` scale.
     Q6K,
+    /// ggml type 40: 64-value blocks, four UE4M3 sub-block scales and 32
+    /// bytes of packed 4-bit E2M1 values (NVFP4).
+    Nvfp4,
 }
 
 impl IQuantType {
     /// Map a ggml type id to a decodable i-quant, if this module supports it.
     pub fn from_ggml_type_id(id: u32) -> Option<Self> {
         match id {
+            16 => Some(Self::Iq2Xxs),
             17 => Some(Self::Iq2Xs),
             18 => Some(Self::Iq3Xxs),
+            19 => Some(Self::Iq1S),
             20 => Some(Self::Iq4Nl),
             21 => Some(Self::Iq3S),
             22 => Some(Self::Iq2S),
             23 => Some(Self::Iq4Xs),
+            40 => Some(Self::Nvfp4),
             42 => Some(Self::Q2_0),
             _ => None,
         }
@@ -110,6 +128,8 @@ impl IQuantType {
         match self {
             Self::Iq4Nl => "IQ4_NL",
             Self::Iq4Xs => "IQ4_XS",
+            Self::Iq2Xxs => "IQ2_XXS",
+            Self::Iq1S => "IQ1_S",
             Self::Iq2Xs => "IQ2_XS",
             Self::Iq2S => "IQ2_S",
             Self::Iq3Xxs => "IQ3_XXS",
@@ -118,6 +138,7 @@ impl IQuantType {
             Self::Q4K => "Q4_K",
             Self::Q5K => "Q5_K",
             Self::Q6K => "Q6_K",
+            Self::Nvfp4 => "NVFP4",
         }
     }
 
@@ -129,6 +150,10 @@ impl IQuantType {
         if matches!(self, Self::Iq2Xs) {
             // Native CUDA kernel is wired; other backends still use CPU dequant/requant.
             return cfg!(feature = "cuda") && device.is_cuda();
+        }
+        if matches!(self, Self::Iq2Xxs | Self::Iq1S | Self::Nvfp4) {
+            // No native kernel yet; load via CPU dequant + requant fallback.
+            return false;
         }
         (cfg!(feature = "sycl") && device.is_sycl())
             || (cfg!(feature = "cuda") && device.is_cuda())
@@ -152,7 +177,10 @@ impl IQuantType {
         match self {
             Self::Iq4Nl => QK4_NL,
             Self::Q2_0 => QK2_0,
+            Self::Nvfp4 => QK_NVFP4,
             Self::Iq4Xs
+            | Self::Iq2Xxs
+            | Self::Iq1S
             | Self::Iq2Xs
             | Self::Iq2S
             | Self::Iq3Xxs
@@ -168,6 +196,8 @@ impl IQuantType {
         match self {
             Self::Iq4Nl => 2 + QK4_NL / 2,
             Self::Iq4Xs => 2 + 2 + QK_K / 64 + QK_K / 2,
+            Self::Iq2Xxs => 2 + QK_K / 4,
+            Self::Iq1S => 2 + QK_K / 8 + QK_K / 16,
             Self::Iq2Xs => 2 + QK_K / 8 * 2 + QK_K / 32,
             Self::Iq2S => 2 + QK_K / 4 + QK_K / 16,
             Self::Iq3Xxs => 2 + 3 * QK_K / 8,
@@ -176,6 +206,7 @@ impl IQuantType {
             Self::Q4K => 2 + 2 + 12 + QK_K / 2,
             Self::Q5K => 2 + 2 + 12 + QK_K / 8 + QK_K / 2,
             Self::Q6K => QK_K / 2 + QK_K / 4 + QK_K / 16 + 2,
+            Self::Nvfp4 => 4 + QK_NVFP4 / 2,
         }
     }
 
@@ -188,6 +219,8 @@ impl IQuantType {
         match self {
             Self::Iq4Nl => dequantize_iq4_nl(blocks, out),
             Self::Iq4Xs => dequantize_iq4_xs(blocks, out),
+            Self::Iq2Xxs => dequantize_iq2_xxs(blocks, out),
+            Self::Iq1S => dequantize_iq1_s(blocks, out),
             Self::Iq2Xs => dequantize_iq2_xs(blocks, out),
             Self::Iq2S => dequantize_iq2_s(blocks, out),
             Self::Iq3Xxs => dequantize_iq3_xxs(blocks, out),
@@ -196,6 +229,7 @@ impl IQuantType {
             Self::Q4K => dequantize_k_quant(GgmlDType::Q4K, blocks, out),
             Self::Q5K => dequantize_k_quant(GgmlDType::Q5K, blocks, out),
             Self::Q6K => dequantize_k_quant(GgmlDType::Q6K, blocks, out),
+            Self::Nvfp4 => dequantize_nvfp4(blocks, out),
         }
     }
 }
@@ -221,7 +255,10 @@ pub fn ggml_type_name(id: u32) -> Option<&'static str> {
         34 => "TQ1_0",
         35 => "TQ2_0",
         39 => "MXFP4",
+        40 => "NVFP4",
+        41 => "Q1_0",
         42 => "Q2_0",
+        43 => "F8_E4M3",
         _ => return None,
     })
 }
@@ -285,6 +322,10 @@ fn grid_byte(entry: u64, j: usize) -> f32 {
     f32::from(entry.to_le_bytes()[j])
 }
 
+fn grid_byte_i8(entry: u64, j: usize) -> f32 {
+    f32::from(entry.to_le_bytes()[j] as i8)
+}
+
 /// `value`, negated when bit `j` of `signs` is set.
 fn signed(value: f32, signs: u8, j: usize) -> f32 {
     if signs & (1 << j) == 0 { value } else { -value }
@@ -310,6 +351,99 @@ const KSIGNS_IQ2XS: [u8; 128] = [
     240, 113, 114, 243, 116, 245, 246, 119, 120, 249, 250, 123, 252, 125, 126, 255,
 ];
 
+
+fn ue4m3_to_f32(x: u8) -> f32 {
+    // ggml_ue4m3_to_fp32: decode unsigned E4M3 scale.
+    if x == 0 || x == 0x7F {
+        return 0.0;
+    }
+    let exp = ((x >> 3) & 0xF) as i32;
+    let man = (x & 0x7) as f32;
+    let raw = if exp == 0 {
+        // subnormal: man * 2^-9
+        man * 2f32.powi(-9)
+    } else {
+        (1.0 + man / 8.0) * 2f32.powi(exp - 7)
+    };
+    raw * 0.5
+}
+
+const KVALUES_MXFP4: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+
+fn dequantize_nvfp4(blocks: &[u8], out: &mut [f32]) {
+    let block_bytes = IQuantType::Nvfp4.block_bytes();
+    for (block, y) in blocks
+        .chunks_exact(block_bytes)
+        .zip(out.chunks_exact_mut(QK_NVFP4))
+    {
+        let scales = &block[0..4];
+        let qs = &block[4..4 + QK_NVFP4 / 2];
+        for s in 0..(QK_NVFP4 / QK_NVFP4_SUB) {
+            let d = ue4m3_to_f32(scales[s]);
+            let yb = &mut y[s * QK_NVFP4_SUB..(s + 1) * QK_NVFP4_SUB];
+            for j in 0..(QK_NVFP4_SUB / 2) {
+                let q = qs[s * (QK_NVFP4_SUB / 2) + j];
+                let v0 = KVALUES_MXFP4[(q & 0x0F) as usize] as f32;
+                let v1 = KVALUES_MXFP4[(q >> 4) as usize] as f32;
+                yb[j] = v0 * d;
+                yb[j + QK_NVFP4_SUB / 2] = v1 * d;
+            }
+        }
+    }
+}
+
+fn dequantize_iq1_s(blocks: &[u8], out: &mut [f32]) {
+    let block_bytes = IQuantType::Iq1S.block_bytes();
+    for (block, y) in blocks
+        .chunks_exact(block_bytes)
+        .zip(out.chunks_exact_mut(QK_K))
+    {
+        let d = block_scale(block);
+        let qs = &block[2..2 + QK_K / 8];
+        let qh_bytes = &block[2 + QK_K / 8..2 + QK_K / 8 + QK_K / 16];
+        let mut y_off = 0usize;
+        let mut qs_off = 0usize;
+        for ib in 0..(QK_K / 32) {
+            let qh = u16::from_le_bytes([qh_bytes[ib * 2], qh_bytes[ib * 2 + 1]]);
+            let dl = d * (2.0 * f32::from(((qh >> 12) & 7) as u8) + 1.0);
+            let delta = if (qh & 0x8000) != 0 { -IQ1S_DELTA } else { IQ1S_DELTA };
+            for l in 0..4usize {
+                let idx = usize::from(qs[qs_off + l]) | (usize::from(((qh >> (3 * l)) & 7) as u16) << 8);
+                let entry = IQ1S_GRID[idx];
+                for j in 0..8usize {
+                    y[y_off + j] = dl * (grid_byte_i8(entry, j) + delta);
+                }
+                y_off += 8;
+            }
+            qs_off += 4;
+        }
+    }
+}
+
+fn dequantize_iq2_xxs(blocks: &[u8], out: &mut [f32]) {
+    let block_bytes = IQuantType::Iq2Xxs.block_bytes();
+    for (block, y) in blocks
+        .chunks_exact(block_bytes)
+        .zip(out.chunks_exact_mut(QK_K))
+    {
+        let d = block_scale(block);
+        let qs = &block[2..2 + QK_K / 4];
+        for ib32 in 0..(QK_K / 32) {
+            let mut aux = [0u8; 8];
+            aux.copy_from_slice(&qs[8 * ib32..8 * ib32 + 8]);
+            let aux32_1 = u32::from_le_bytes([aux[4], aux[5], aux[6], aux[7]]);
+            let db = d * (0.5 + f32::from((aux32_1 >> 28) as u8)) * 0.25;
+            for l in 0..4usize {
+                let grid = IQ2XXS_GRID[usize::from(aux[l])];
+                let signs = KSIGNS_IQ2XS[usize::from(((aux32_1 >> (7 * l)) & 127) as u8)];
+                let yb = &mut y[32 * ib32 + 8 * l..32 * ib32 + 8 * (l + 1)];
+                for (j, v) in yb.iter_mut().enumerate() {
+                    *v = signed(db * grid_byte(grid, j), signs, j);
+                }
+            }
+        }
+    }
+}
 fn dequantize_iq2_xs(blocks: &[u8], out: &mut [f32]) {
     let block_bytes = IQuantType::Iq2Xs.block_bytes();
     for (block, y) in blocks

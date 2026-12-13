@@ -13,7 +13,7 @@ use std::path::Path;
 
 use super::backend::{
     ExpertPromotionPolicy, Gemma4Backend, HunyuanBackend, Inkling2Backend, Minicpm5Backend,
-    ModelBackend, Qwen3_5Backend, Qwen3Backend, Qwen4ExpBackend, Qwen25Backend,
+    ModelBackend, NanbeigeBackend, Qwen3_5Backend, Qwen3Backend, Qwen4ExpBackend, Qwen25Backend,
 };
 use crate::chat_template::{AutoChatTemplate, ChatTemplateProcessor, HunyuanChatTemplate};
 
@@ -33,6 +33,7 @@ pub enum ModelType {
     Minicpm5,
     MinicpmV46,
     MiniCpmODuplex,
+    Nanbeige,
     Qwen25,
     Qwen3,
     Qwen3_5,
@@ -73,6 +74,7 @@ impl ModelType {
             "minicpmo" | "minicpm-o" | "minicpm_o" | "minicpmoduplex" | "minicpm-o-duplex"
             | "minicpm_o_duplex" => Self::MiniCpmODuplex,
             "minicpm5" | "minicpm-5" | "minicpm_5" | "minicpm" => Self::Minicpm5,
+            "nanbeige" | "nanbeige4" | "nanbeige4.3" | "nanbeige-4.3" => Self::Nanbeige,
             "qwen25" | "qwen2.5" | "qwen2" => Self::Qwen25,
             // Qwen3-Coder ships model_type "qwen3moe"; it uses the same Qwen3 architecture.
             "qwen3" | "qwen3moe" => Self::Qwen3,
@@ -109,6 +111,7 @@ impl ModelType {
             Self::Minicpm5 => "minicpm5",
             Self::MinicpmV46 => "minicpmv4_6",
             Self::MiniCpmODuplex => "minicpmo_duplex",
+            Self::Nanbeige => "nanbeige",
             Self::Qwen25 => "qwen25",
             Self::Qwen3 => "qwen3",
             Self::Qwen3_5 => "qwen3_5",
@@ -263,6 +266,7 @@ pub fn detect_model_type(model_path: &str) -> ModelType {
                 },
                 "qwen4_exp" | "qwen4_exp_text" => return ModelType::Qwen4Exp,
                 "inkling2_loop" | "inkling2_loop_text" => return ModelType::Inkling2,
+                "nanbeige" => return ModelType::Nanbeige,
                 "minicpmv4_6" | "minicpmv4.6" | "minicpmv4_7" | "minicpmv4.7" => {
                     return ModelType::MinicpmV46;
                 },
@@ -344,6 +348,9 @@ pub fn detect_model_type(model_path: &str) -> ModelType {
                 if a.contains("qwen3") {
                     return ModelType::Qwen3;
                 }
+                if a.contains("nanbeige") {
+                    return ModelType::Nanbeige;
+                }
                 if a.contains("qwen2") {
                     return ModelType::Qwen25;
                 }
@@ -421,6 +428,8 @@ pub fn detect_model_type(model_path: &str) -> ModelType {
         .any(|m| path_lower.contains(m))
     {
         ModelType::Qwen3_5
+    } else if path_lower.contains("nanbeige") {
+        ModelType::Nanbeige
     } else if path_lower.contains("qwen3") {
         ModelType::Qwen3
     } else if path_lower.contains("qwen2") || path_lower.contains("qwen25") {
@@ -663,6 +672,7 @@ pub fn create_backend(
                 model_path, device, dtype, mc_fmt,
             )?))
         },
+        ModelType::Nanbeige => Ok(Box::new(NanbeigeBackend::new(model_path, device, dtype)?)),
         ModelType::Qwen25 => Ok(Box::new(Qwen25Backend::new(model_path, device, dtype)?)),
         ModelType::Qwen3 => Ok(Box::new(Qwen3Backend::new(
             model_path, devices, dtype, promotion,

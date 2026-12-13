@@ -55,6 +55,7 @@ fn type_tag(ty: IQuantType) -> i32 {
     match ty {
         IQuantType::Iq4Nl => 0,
         IQuantType::Iq4Xs => 1,
+        IQuantType::Iq2Xxs => 12,
         IQuantType::Iq2S => 2,
         IQuantType::Iq2Xs => 2,
         IQuantType::Iq3Xxs => 3,
@@ -63,6 +64,9 @@ fn type_tag(ty: IQuantType) -> i32 {
         IQuantType::Q4K => 6,
         IQuantType::Q5K => 7,
         IQuantType::Q6K => 8,
+        // No native SYCL kernel yet; has_native_kernel() gates these out.
+        IQuantType::Iq1S => 10,
+        IQuantType::Nvfp4 => 11,
     }
 }
 

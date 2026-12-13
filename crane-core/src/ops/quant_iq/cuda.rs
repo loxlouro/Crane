@@ -300,6 +300,8 @@ fn type_tag(ty: IQuantType) -> &'static str {
     match ty {
         IQuantType::Iq4Nl => "iq4_nl",
         IQuantType::Iq4Xs => "iq4_xs",
+        IQuantType::Iq2Xxs => "iq2_xxs",
+        IQuantType::Iq1S => "iq1_s",
         IQuantType::Iq2S => "iq2_s",
         IQuantType::Iq2Xs => "iq2_xs",
         IQuantType::Iq3Xxs => "iq3_xxs",
@@ -308,6 +310,7 @@ fn type_tag(ty: IQuantType) -> &'static str {
         IQuantType::Q4K => "q4_k",
         IQuantType::Q5K => "q5_k",
         IQuantType::Q6K => "q6_k",
+        IQuantType::Nvfp4 => "nvfp4",
     }
 }
 
