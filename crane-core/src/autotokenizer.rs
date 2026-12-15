@@ -501,6 +501,19 @@ impl AutoTokenizer {
         // Rewrite Python-style method calls to minijinja filter syntax.
         // e.g. `content.startswith('x')` → `content | startswith('x')`
         let template_str = rewrite_python_str_methods(template_str);
+        // HF templates may use {% generation %}...{% endgeneration %} blocks
+        // (assistant-generation masking). minijinja doesn't support this custom
+        // tag, but for inference the content should be rendered normally, so
+        // strip the markers.
+        let template_str = template_str
+            .replace("{%- generation -%}", "")
+            .replace("{% generation -%}", "")
+            .replace("{%- generation %}", "")
+            .replace("{% generation %}", "")
+            .replace("{%- endgeneration -%}", "")
+            .replace("{% endgeneration -%}", "")
+            .replace("{%- endgeneration %}", "")
+            .replace("{% endgeneration %}", "");
 
         let mut env = minijinja::Environment::new();
         // Register Python-compatible builtins (tojson, namespace, etc.)
