@@ -57,4 +57,4 @@ fst = "0.4"
 
 
 [patch.crates-io]
-cudarc = { path = "C:/Users/loxlo/AppData/Local/Temp/opencode/cudarc-0.19.10-patched" }
+cudarc = { path = "P:/AI/cudarc-0.19.10-patched" }

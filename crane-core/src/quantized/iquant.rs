@@ -9,7 +9,8 @@
 //! Candle; this module decodes them.
 //!
 //! Where a native kernel exists ([`IQuantType::has_native_kernel`]: every
-//! type on SYCL, Metal, CUDA and `ROCm`), linear layers ([`IQuantLinear`])
+//! type except `IQ2_XXS` and `IQ1_S` on CUDA, every type on SYCL, Metal and
+//! `ROCm`), linear layers ([`IQuantLinear`])
 //! and packed `MoE` experts ([`IQuantExperts`]) keep the packed encoding.
 //! The k-quants `Q4_K` / `Q5_K` / `Q6_K` are listed too, for packed experts
 //! only: Candle runs them as linear layers itself, and the kernels here take
@@ -147,11 +148,11 @@ impl IQuantType {
     /// `ROCm` run every type. Anything else is re-quantized.
     #[must_use]
     pub fn has_native_kernel(self, device: &Device) -> bool {
-        if matches!(self, Self::Iq2Xs) {
-            // Native CUDA kernel is wired; other backends still use CPU dequant/requant.
+        if matches!(self, Self::Iq2Xs | Self::Nvfp4) {
+            // Native CUDA kernels are wired; other backends still use CPU dequant/requant.
             return cfg!(feature = "cuda") && device.is_cuda();
         }
-        if matches!(self, Self::Iq2Xxs | Self::Iq1S | Self::Nvfp4) {
+        if matches!(self, Self::Iq2Xxs | Self::Iq1S) {
             // No native kernel yet; load via CPU dequant + requant fallback.
             return false;
         }
@@ -1441,6 +1442,114 @@ mod tests {
             assert_eq!(out[j], 2.0 * f32::from(KVALUES_IQ4NL[j]));
             assert_eq!(out[j + 16], 2.0 * f32::from(KVALUES_IQ4NL[15 - j]));
         }
+    }
+
+    /// One NVFP4 block from explicit fields: four ue4m3 sub-block scales and
+    /// 32 bytes of E2M1 nibbles.
+    fn nvfp4_block(scales: [u8; 4], qs: [u8; 32]) -> Vec<u8> {
+        let mut out = scales.to_vec();
+        out.extend_from_slice(&qs);
+        out
+    }
+
+    #[test]
+    fn nvfp4_decodes_scales_and_nibbles() {
+        // Scales hit the subnormal, normal and half-folded branches of
+        // `ue4m3_to_f32`; nibbles walk every E2M1 code including signs.
+        let scales = [0, 1, 120, 255];
+        let qs: [u8; 32] = std::array::from_fn(|i| ((i * 17 + 3) % 256) as u8);
+        let block = nvfp4_block(scales, qs);
+        let mut out = [0f32; 64];
+        IQuantType::Nvfp4.dequantize(&block, &mut out);
+        for s in 0..4 {
+            let exp = i32::from(scales[s] >> 3) & 0xf;
+            let man = f32::from(scales[s] & 0x7);
+            let raw = if exp == 0 {
+                man * 2f32.powi(-9)
+            } else {
+                (1.0 + man / 8.0) * 2f32.powi(exp - 7)
+            };
+            let d = raw * 0.5;
+            for j in 0..8 {
+                let q = qs[s * 8 + j];
+                assert_eq!(
+                    out[s * 16 + j],
+                    d * f32::from(KVALUES_MXFP4[usize::from(q & 0xf)])
+                );
+                assert_eq!(
+                    out[s * 16 + 8 + j],
+                    d * f32::from(KVALUES_MXFP4[usize::from(q >> 4)])
+                );
+            }
+        }
+    }
+
+    /// The CUDA NVFP4 kernels (matvec decode path and chunked prefill
+    /// dequantize path) must reproduce the CPU reference decode.
+    #[test]
+    fn nvfp4_cuda_forward_matches_cpu_reference() -> Result<()> {
+        let Ok(device) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let (rows, cols) = (64, 256);
+        let packed = random_blocks(IQuantType::Nvfp4, rows * cols / 64, 7);
+        let lin = IQuantLinear::new(IQuantType::Nvfp4, packed.clone(), rows, cols, &device)?;
+        let mut values = vec![0f32; rows * cols];
+        IQuantType::Nvfp4.dequantize(&packed, &mut values);
+        let w = Tensor::from_vec(values, (rows, cols), &Device::Cpu)?.to_device(&device)?;
+
+        // Prefill path: many input rows take chunked dequantize + matmul.
+        let xs = (Tensor::randn(0f32, 1.0, (40, cols), &device)? * 0.1)?;
+        let got = lin.forward(&xs)?;
+        let want = xs.matmul(&w.t()?)?;
+        let diff = (&got - &want)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert!(diff < 1e-3, "prefill path max diff {diff}");
+
+        // Decode path: few input rows take the by-row matvec kernel.
+        let xs = (Tensor::randn(0f32, 1.0, (3, cols), &device)? * 0.1)?;
+        let got = lin.forward(&xs)?;
+        let want = xs.matmul(&w.t()?)?;
+        let diff = (&got - &want)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert!(diff < 1e-3, "matvec path max diff {diff}");
+        Ok(())
+    }
+
+    /// The by-expert-id `MoE` kernel on packed NVFP4 experts must reproduce
+    /// per-expert CPU reference matmuls.
+    #[test]
+    fn nvfp4_cuda_indexed_experts_match_cpu_reference() -> Result<()> {
+        let Ok(device) = Device::new_cuda(0) else {
+            return Ok(());
+        };
+        let (experts, rows, cols) = (4usize, 8, 256);
+        let packed = random_blocks(IQuantType::Nvfp4, experts * rows * cols / 64, 11);
+        let exp = IQuantExperts::new(IQuantType::Nvfp4, packed.clone(), [experts, rows, cols], &device)?;
+        let ids = [0u32, 3, 1, 1, 2, 0, 3, 2];
+        let ids = Tensor::from_vec(ids.to_vec(), (ids.len(),), &device)?;
+        let n_pairs = ids.elem_count();
+        let xs = (Tensor::randn(0f32, 1.0, (n_pairs, cols), &device)? * 0.1)?;
+        let got = exp.forward_indexed(&xs, &ids, 1)?;
+
+        let expert_bytes = rows * (cols / 64) * IQuantType::Nvfp4.block_bytes();
+        let mut worst = 0f32;
+        for (p, &e) in ids.to_vec1::<u32>()?.iter().enumerate() {
+            let e = e as usize;
+            let mut values = vec![0f32; rows * cols];
+            IQuantType::Nvfp4.dequantize(
+                &packed[e * expert_bytes..(e + 1) * expert_bytes],
+                &mut values,
+            );
+            let w = Tensor::from_vec(values, (rows, cols), &Device::Cpu)?;
+            let x = xs.narrow(0, p, 1)?.to_device(&Device::Cpu)?;
+            let want = x.matmul(&w.t()?)?;
+            let diff = (got.narrow(0, p, 1)?.to_device(&Device::Cpu)? - want)?
+                .abs()?
+                .max_all()?
+                .to_scalar::<f32>()?;
+            worst = worst.max(diff);
+        }
+        assert!(worst < 1e-3, "indexed experts max diff {worst}");
+        Ok(())
     }
 
     #[test]

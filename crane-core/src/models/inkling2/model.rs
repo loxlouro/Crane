@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use candle_core::quantized::gguf_file::Value;
 use candle_core::{D, DType, Device, Result, Tensor, bail};
@@ -15,8 +16,11 @@ use super::loop_::{
     GateWeights, LoopState, LoopWeights, control, ctrl_ffn, ctrl_k, ctrl_q, ctrl_v,
     execution_plan, needs_message,
 };
+use crate::ops::fused_ops::swiglu::swiglu;
 use crate::ops::linear::LinearLayer;
+use crate::quantized::extended_gguf::IQuantTensorInfo;
 use crate::quantized::gguf_file::Gguf;
+use crate::quantized::iquant::IQuantExperts;
 use candle_core::quantized::QTensor;
 
 #[must_use]
@@ -87,6 +91,142 @@ fn dequant<R: std::io::Read + std::io::Seek>(gg:&mut Gguf<R>, name:&str, dtype:D
 fn try_dequant<R: std::io::Read + std::io::Seek>(gg:&mut Gguf<R>, name:&str, dtype:DType, device:&Device)->Result<Option<Tensor>>{
     if !gg.contains_tensor(name) { return Ok(None);} Ok(Some(dequant(gg,name,dtype,device)?))
 }
+
+/// The packed GGUF bytes of i-quant tensor `info`, straight from the mmap.
+fn raw_tensor_bytes<'a>(
+    mmap: &'a [u8],
+    data_offset: u64,
+    info: &IQuantTensorInfo,
+) -> Result<&'a [u8]> {
+    let elems: usize = info.shape.iter().product();
+    let bytes = elems / info.ty.block_size() * info.ty.block_bytes();
+    let start = usize::try_from(data_offset + info.offset)
+        .map_err(|_| candle_core::Error::Msg("tensor offset overflow".into()))?;
+    mmap.get(start..start.checked_add(bytes).unwrap_or(usize::MAX)).ok_or_else(|| {
+        candle_core::Error::Msg("i-quant tensor data exceeds the GGUF file".into())
+    })
+}
+
+/// The `<name>.scale` per-expert F32 global scale of a GGML NVFP4 packed
+/// tensor (`None` for other encodings, which are self-contained). GGML
+/// NVFP4 blocks carry only the ue4m3 sub-block scales; the tensor-wide
+/// scale lives beside the tensor (see llama.cpp discussion #22042), so the
+/// decoded weights must be multiplied by it. Applied at forward time to
+/// keep the packed bytes untouched.
+fn load_expert_scale<R: std::io::Read + std::io::Seek>(
+    gg: &mut Gguf<R>,
+    weight_name: &str,
+    device: &Device,
+) -> Result<Option<Tensor>> {
+    let scale_name = weight_name.trim_end_matches(".weight").to_string() + ".scale";
+    if !gg.contains_tensor(&scale_name) {
+        return Ok(None);
+    }
+    Ok(Some(
+        gg.dequant_tensor(&scale_name)?.to_dtype(DType::F32)?,
+    ))
+}
+
+/// Load one layer's routed experts, keeping every projection in its packed
+/// quantized encoding. On CUDA the i-quant experts (`NVFP4`, `IQ2_*`, `IQ3_*`,
+/// `IQ4_NL`) stay packed behind by-id kernels: the fused `ffn_gate_up_exps`
+/// tensor is split into gate and up halves at the packed-byte level (each
+/// expert's rows are contiguous, so the split is two byte-range copies) and
+/// uploaded as [`IQuantExperts`] directly from the mmap. No tensor is ever
+/// decoded into a dense buffer, so peak load memory is O(packed bytes) with
+/// no per-tensor f32 staging.
+fn load_moe_layer<R: std::io::Read + std::io::Seek>(
+    gg: &mut Gguf<R>,
+    iquant: &HashMap<String, IQuantTensorInfo>,
+    mmap: &[u8],
+    data_offset: u64,
+    layer_idx: usize,
+    cfg: &Inkling2Config,
+    device: &Device,
+) -> Result<MoeLayer> {
+    let p = format!("blk.{layer_idx}");
+    let gate_inp = gg
+        .dequant_tensor(&format!("{p}.ffn_gate_inp.weight"))?
+        .to_dtype(DType::F32)?;
+    let gate_bias = try_dequant(gg, &format!("{p}.exp_probs_b.bias"), DType::F32, device)?;
+    let gate_up_name = format!("{p}.ffn_gate_up_exps.weight");
+    let down_name = format!("{p}.ffn_down_exps.weight");
+
+    let weights = match iquant.get(&gate_up_name).cloned() {
+        Some(info) if info.shape.len() == 3 && info.ty.has_native_experts_kernel(device) => {
+            if !gg.has_native_iquant_experts(&down_name, device) {
+                bail!(
+                    "{down_name} has no packed-expert kernel on this device; \
+                     this model needs CUDA (or CRANE_IQ_REQUANT off) to load without re-quantization"
+                )
+            }
+            // `info.shape` is outermost-first after the probe's reversal:
+            // `[experts, rows (2*inter), cols (hidden)]`.
+            let [experts, rows, cols] = [info.shape[0], info.shape[1], info.shape[2]];
+            let ty = info.ty;
+            let inter = rows / 2;
+            let packed = raw_tensor_bytes(mmap, data_offset, &info)?;
+            let row_bytes = cols / ty.block_size() * ty.block_bytes();
+            let expert_bytes = rows * row_bytes;
+            if packed.len() != experts * expert_bytes {
+                bail!(
+                    "{gate_up_name}: expected {} packed bytes, got {}",
+                    experts * expert_bytes,
+                    packed.len()
+                )
+            }
+            // Per expert: rows [0, inter) are the gate half, [inter, 2*inter)
+            // the up half. Concatenating those ranges re-packs the tensor as
+            // two `[experts, inter, cols]` projections without decoding.
+            let mut gate_packed = Vec::with_capacity(experts * inter * row_bytes);
+            let mut up_packed = Vec::with_capacity(experts * inter * row_bytes);
+            for e in 0..experts {
+                let start = e * expert_bytes;
+                gate_packed.extend_from_slice(&packed[start..start + inter * row_bytes]);
+                up_packed.extend_from_slice(&packed[start + inter * row_bytes..start + expert_bytes]);
+            }
+            let gate = IQuantExperts::new(ty, gate_packed, [experts, inter, cols], device)?;
+            let up = IQuantExperts::new(ty, up_packed, [experts, inter, cols], device)?;
+            let down = gg
+                .iquant_experts(&down_name, device)?
+                .ok_or_else(|| candle_core::Error::Msg(format!("{down_name} is not packed")))?;
+            MoeWeights::IQuant {
+                gate,
+                up,
+                down,
+                gate_up_scale: load_expert_scale(gg, &gate_up_name, device)?,
+                down_scale: load_expert_scale(gg, &down_name, device)?,
+            }
+        },
+        _ => {
+            // Candle-parsed k-quant gate_up (e.g. Q3_K), or a device without
+            // by-id i-quant kernels: the packed tensor keeps its quantized
+            // encoding (`QTensor`); i-quant down stays packed when a kernel
+            // runs it, otherwise both re-quantize through the Gguf fallback.
+            let gate_up = Arc::new(gg.tensor(&gate_up_name)?);
+            let down = match gg.iquant_experts(&down_name, device)? {
+                Some(down) => MoeWeights::MixedQTensorGateUp {
+                    down_scale: load_expert_scale(gg, &down_name, device)?,
+                    gate_up,
+                    down,
+                },
+                None => MoeWeights::QTensor { gate_up, down: Arc::new(gg.tensor(&down_name)?) },
+            };
+            down
+        },
+    };
+
+    Ok(MoeLayer {
+        gate: gate_inp,
+        gate_bias,
+        weights,
+        top_k: cfg.num_experts_per_tok,
+        route_scale: cfg.route_scale,
+        n_experts: cfg.num_experts,
+        hidden: cfg.hidden_size,
+        inter: cfg.moe_intermediate_size,
+    })
+}
 fn repeat_kv(x:&Tensor, groups:usize)->Result<Tensor>{
     if groups==1 {return Ok(x.clone());}
     let (h,n,d)=x.dims3()?; x.unsqueeze(1)?.expand((h,groups,n,d))?.reshape((h*groups,n,d))
@@ -125,11 +265,39 @@ fn causal_short_conv(x:&Tensor, weight:&Tensor, state:&Tensor)->Result<(Tensor,T
     Ok((out,new_state))
 }
 
+/// How a layer's routed experts are held. Every variant keeps the packed
+/// quantized encoding on the device: i-quant experts (`NVFP4`, `IQ2_*`,
+/// `IQ3_*`, `IQ4_NL`) stay packed behind by-id kernels on CUDA, and
+/// Candle-parsed k-quants (e.g. `Q3_K`) stay packed `QTensor`s dispatched
+/// through `indexed_moe_forward`. Nothing is dequantized into a dense
+/// buffer at load time.
+enum MoeWeights {
+    /// Fused `ffn_gate_up_exps` split into gate/up plus `ffn_down_exps`, all
+    /// i-quant, packed on a device with by-id kernels. `gate_up_scale` /
+    /// `down_scale` are the GGUF `<name>.scale` per-expert F32 global scales
+    /// of the NVFP4 tensors (GGML NVFP4 blocks are not self-contained; see
+    /// llama.cpp discussion #22042): each routed pair's projection output is
+    /// multiplied by the scale of the expert it used, which keeps the packed
+    /// weights untouched.
+    IQuant {
+        gate: IQuantExperts,
+        up: IQuantExperts,
+        down: IQuantExperts,
+        gate_up_scale: Option<Tensor>,
+        down_scale: Option<Tensor>,
+    },
+    /// Candle-parsed k-quant fused gate_up + i-quant down.
+    MixedQTensorGateUp { gate_up: Arc<QTensor>, down: IQuantExperts, down_scale: Option<Tensor> },
+    /// Re-quantized packed tensors (CPU and devices without by-id kernels).
+    /// Note: the re-quantization ignores `<name>.scale`, so NVFP4 experts on
+    /// such devices run at the wrong magnitude.
+    QTensor { gate_up: Arc<QTensor>, down: Arc<QTensor> },
+}
+
 struct MoeLayer {
-    gate: Tensor, // [n_experts, hidden] f32
+    gate: Tensor, // [n_experts, hidden] f32 router weight
     gate_bias: Option<Tensor>,
-    gate_up: QTensor, // packed [n_experts, 2*inter, hidden]
-    down: QTensor,    // packed [n_experts, hidden, inter]
+    weights: MoeWeights,
     top_k: usize,
     route_scale: f64,
     n_experts: usize,
@@ -137,46 +305,130 @@ struct MoeLayer {
     inter: usize,
 }
 impl MoeLayer {
-    fn forward(&self, x:&Tensor)->Result<Tensor>{
-        let (seq, hidden)=x.dims2()?;
-        let xf=x.to_dtype(DType::F32)?;
-        let logits=xf.matmul(&self.gate.to_dtype(DType::F32)?.t()?)?;
-        let logits = if let Some(b)=&self.gate_bias { logits.broadcast_add(&b.to_dtype(DType::F32)?.reshape((1,b.elem_count()))?)? } else { logits };
-        let probs=sigmoid(&logits)?;
-        let topk_ids=probs.arg_sort_last_dim(false)?.narrow(D::Minus1,0,self.top_k)?.contiguous()?;
-        let selected=probs.gather(&topk_ids.contiguous()?, D::Minus1)?;
-        let total=selected.sum_keepdim(D::Minus1)?;
-        let topk_w=(selected.broadcast_div(&total)? * self.route_scale)?; // [seq,k]
-        let ids=topk_ids.to_vec2::<u32>()?;
-        let ws=topk_w.to_vec2::<f32>()?;
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        let (seq, _hidden) = x.dims2()?;
+        let xf = x.to_dtype(DType::F32)?;
+        let logits = xf.matmul(&self.gate.to_dtype(DType::F32)?.t()?)?;
+        let logits = if let Some(b) = &self.gate_bias {
+            logits.broadcast_add(&b.to_dtype(DType::F32)?.reshape((1, b.elem_count()))?)?
+        } else {
+            logits
+        };
+        let (topk_ids, topk_w) =
+            super::moe::sigmoid_topk_routing(&logits, self.top_k, self.route_scale)?;
+        let out = match &self.weights {
+            MoeWeights::IQuant { gate, up, down, gate_up_scale, down_scale } => {
+                Self::forward_iquant(
+                    gate, up, down, gate_up_scale.as_ref(), down_scale.as_ref(), &xf, &topk_ids,
+                    &topk_w, x.dtype(),
+                )?
+            },
+            MoeWeights::MixedQTensorGateUp { gate_up, down, down_scale } => {
+                let ids = topk_ids.flatten_all()?.contiguous()?;
+                let xs_3d = xf.unsqueeze(1)?.contiguous()?; // [seq, 1, hidden]
+                let gate_up_out = gate_up.indexed_moe_forward(&xs_3d, &topk_ids)?; // [seq, k, 2*inter]
+                let gate = gate_up_out.narrow(D::Minus1, 0, self.inter)?;
+                let up = gate_up_out.narrow(D::Minus1, self.inter, self.inter)?;
+                let hidden = swiglu(&gate, &up)?; // [seq, k, inter]
+                let hidden = hidden.reshape((seq * self.top_k, self.inter))?;
+                let mut down_out = down.forward_indexed(&hidden, &ids, 1)?; // [seq*k, hidden]
+                if let Some(s) = down_scale {
+                    down_out = scale_pairs(down_out, s, &ids)?;
+                }
+                crate::ops::fused_ops::moe_combine::moe_combine(
+                    &down_out,
+                    None,
+                    &topk_w,
+                    x.dtype(),
+                )?
+            },
+            MoeWeights::QTensor { gate_up, down } => {
+                let mut routing = crate::models::modules::moe::MoeRouting::new();
+                routing.compute(&topk_ids, self.n_experts)?;
+                let xs_3d = xf.unsqueeze(1)?.contiguous()?;
+                let gate_up_out =
+                    crate::models::modules::moe::cpu_indexed_moe_forward(gate_up, &xs_3d, &routing)?;
+                let gate = gate_up_out.narrow(D::Minus1, 0, self.inter)?;
+                let up = gate_up_out.narrow(D::Minus1, self.inter, self.inter)?;
+                let hidden = swiglu(&gate, &up)?; // [seq, k, inter]
+                let down_out = crate::models::modules::moe::cpu_indexed_moe_forward(down, &hidden, &routing)?;
+                // [seq, k, hidden] -> weighted sum over top-k -> [seq, hidden]
+                let weighted = down_out.broadcast_mul(&topk_w.unsqueeze(D::Minus1)?)?;
+                weighted.sum(D::Minus2)?.to_dtype(x.dtype())?
+            },
+        };
+        Ok(out)
+    }
 
-        // Dequant full packed tensors on CPU once? too big. Instead dequant full tensors once and cache? no.
-        // Minimal: dequantize full packed tensors to CPU f32 once per forward (still big) -- but we need to avoid.
-        // Pragmatic: dequantize full tensors to CPU F16 to cut size, then index by expert.
-        let gu = self.gate_up.dequantize(&Device::Cpu)?.to_dtype(DType::F16)?; // [n_experts,2*inter,hidden]
-        let dn = self.down.dequantize(&Device::Cpu)?.to_dtype(DType::F16)?;    // [n_experts,hidden,inter]
-        let xcpu = xf.to_device(&Device::Cpu)?.to_dtype(DType::F16)?;
-        let mut out = Tensor::zeros((seq, hidden), DType::F16, &Device::Cpu)?;
-        for t in 0..seq {
-            let xt = xcpu.narrow(0,t,1)?; // [1,hidden]
-            for ki in 0..self.top_k {
-                let e = ids[t][ki] as usize; if e>=self.n_experts { continue; }
-                let w = ws[t][ki] as f32;
-                let gu_e = gu.narrow(0,e,1)?.squeeze(0)?; // [2*inter,hidden]
-                let dn_e = dn.narrow(0,e,1)?.squeeze(0)?; // [hidden,inter]
-                let gate = xt.matmul(&gu_e.narrow(0,0,self.inter)?.t()?)?; // [1,inter]
-                let up = xt.matmul(&gu_e.narrow(0,self.inter,self.inter)?.t()?)?;
-                let gate = candle_nn::ops::silu(&gate.to_dtype(DType::F32)?)?.to_dtype(DType::F16)?;
-                let act = (gate * up)?; // [1,inter]
-                let y = act.matmul(&dn_e.t()?)?; // [1,hidden]
-                let y = (y.to_dtype(DType::F32)? * (w as f64))?.to_dtype(DType::F16)?;
-                let cur = out.narrow(0,t,1)?;
-                let updated = (cur.to_dtype(DType::F32)? + y.to_dtype(DType::F32)?)?.to_dtype(DType::F16)?;
-                out = out.slice_assign(&[t..t+1, 0..hidden], &updated)?;
+    /// Packed i-quant experts: one routing plan shared across all three
+    /// projections for prefill-sized routings, by-id matvecs for decode
+    /// (see [`PackedIQuantExperts::forward`] in `models/modules/moe.rs`).
+    ///
+    /// When the packed tensors carry a `<name>.scale` global scale (GGML
+    /// NVFP4), the shared-plan path is skipped: its outputs come back in
+    /// plan order, and the per-pair expert scales are easiest to apply on
+    /// [`IQuantExperts::forward_indexed`]'s pair-ordered outputs.
+    fn forward_iquant(
+        gate: &IQuantExperts,
+        up: &IQuantExperts,
+        down: &IQuantExperts,
+        gate_up_scale: Option<&Tensor>,
+        down_scale: Option<&Tensor>,
+        xs_f32: &Tensor,
+        topk_ids: &Tensor,
+        topk_weights: &Tensor,
+        out_dtype: DType,
+    ) -> Result<Tensor> {
+        let ids = topk_ids.flatten_all()?.contiguous()?;
+        let top_k = topk_ids.dim(1)?;
+        if gate_up_scale.is_none() && down_scale.is_none() {
+            #[cfg(any(feature = "cuda", feature = "sycl", feature = "metal", feature = "rocm"))]
+            {
+                use crate::ops::quant_iq::PlanLayout;
+                let layouts = [PlanLayout::Rows(top_k), PlanLayout::PlanOrder];
+                if let Some(plan) = gate.gemm_plan(&ids, &layouts)? {
+                    let [g, u]: [Tensor; 2] = IQuantExperts::forward_planned(
+                        &[gate, up],
+                        xs_f32,
+                        &plan,
+                        PlanLayout::Rows(top_k),
+                    )?
+                    .try_into()
+                    .map_err(|_| {
+                        candle_core::Error::Msg("expected gate and up outputs".into())
+                    })?;
+                    let hidden = swiglu(&g, &u)?;
+                    let mut down_out =
+                        IQuantExperts::forward_planned(&[down], &hidden, &plan, PlanLayout::PlanOrder)?;
+                    return crate::ops::fused_ops::moe_combine::moe_combine(
+                        &down_out.remove(0),
+                        Some(&plan.position()?),
+                        topk_weights,
+                        out_dtype,
+                    );
+                }
             }
         }
-        out.to_device(x.device())?.to_dtype(x.dtype())
+        let mut g = gate.forward_indexed(xs_f32, &ids, top_k)?;
+        let mut u = up.forward_indexed(xs_f32, &ids, top_k)?;
+        if let Some(s) = gate_up_scale {
+            g = scale_pairs(g, s, &ids)?;
+            u = scale_pairs(u, s, &ids)?;
+        }
+        let hidden = swiglu(&g, &u)?;
+        let mut down_out = down.forward_indexed(&hidden, &ids, 1)?;
+        if let Some(s) = down_scale {
+            down_out = scale_pairs(down_out, s, &ids)?;
+        }
+        crate::ops::fused_ops::moe_combine::moe_combine(&down_out, None, topk_weights, out_dtype)
     }
+}
+
+/// Multiplies row `p` of `y` (`[pairs, rows]`, pair order) by `scale[ids[p]]`
+/// — the per-expert global scale of a GGML NVFP4 packed expert tensor.
+fn scale_pairs(y: Tensor, scale: &Tensor, ids: &Tensor) -> Result<Tensor> {
+    let pair_scale = scale.index_select(&ids.to_device(scale.device())?, 0)?; // [pairs]
+    y.broadcast_mul(&pair_scale.unsqueeze(1)?)
 }
 
 struct LayerWeights {
@@ -242,6 +494,12 @@ impl Model {
         }
         let cfg = Inkling2Config::from_gguf(&ct.metadata)?;
         let dtype = compute_dtype(device);
+        // Raw i-quant tensor facts, kept out of the `Gguf` (which takes
+        // ownership of them) so packed expert tensors can be split and
+        // uploaded in their original encoding without any CPU decode.
+        let iquant: HashMap<String, IQuantTensorInfo> = extended.iquant.clone();
+        let data_offset = ct.tensor_data_offset;
+        let file = mmap.as_ref();
         let mut gg = Gguf::new_extended(ct, std::io::Cursor::new(mmap.as_ref()), device.clone(), dtype, extended)?;
         let embed = gg.quantized_embedding("token_embd.weight", cfg.hidden_size)?;
         let token_embd_norm = try_dequant(&mut gg, "token_embd_norm.weight", dtype, device)?;
@@ -273,11 +531,9 @@ impl Model {
             let v_conv = dequant(&mut gg, &format!("{p}.attn_v_conv.weight"), dtype, device)?;
             let attn_post_conv = dequant(&mut gg, &format!("{p}.attn_post_conv.weight"), dtype, device)?;
             let ffn_post_conv = dequant(&mut gg, &format!("{p}.ffn_post_conv.weight"), dtype, device)?;
-            let gate_inp = dequant(&mut gg, &format!("{p}.ffn_gate_inp.weight"), DType::F32, device)?; // [n_experts, hidden]
-            let gate_bias = try_dequant(&mut gg, &format!("{p}.exp_probs_b.bias"), DType::F32, device)?;
-            let gate_up = gg.tensor(&format!("{p}.ffn_gate_up_exps.weight"))?;
-            let down = gg.tensor(&format!("{p}.ffn_down_exps.weight"))?;
-            let moe = MoeLayer { gate: gate_inp, gate_bias, gate_up, down, top_k: cfg.num_experts_per_tok, route_scale: cfg.route_scale, n_experts: cfg.num_experts, hidden: cfg.hidden_size, inter: cfg.moe_intermediate_size };
+            let moe = load_moe_layer(
+                &mut gg, &iquant, file, data_offset, i, &cfg, device,
+            )?;
 
             let loop_weights = if (cfg.loop_config.core_start..cfg.loop_config.core_end).contains(&i) {
                 let mut load_g = |name:&str| -> Result<GateWeights> {
@@ -368,7 +624,11 @@ impl Model {
         let rel_full = rel_full.reshape((seq,h,extent))?.permute((1,0,2))?.contiguous()?;
         let (slots, valid) = relative_slots(q_pos, kv_pos, extent);
         let kv_len = kv_pos.len();
-        let slots_t = Tensor::from_vec(slots, (h, seq, kv_len), dev)?;
+        // `relative_slots` yields one `[seq, kv]` table shared by every head.
+        let slots_t = Tensor::from_vec(slots, (seq, kv_len), dev)?
+            .reshape((1, seq, kv_len))?
+            .expand((h, seq, kv_len))?
+            .contiguous()?;
         let bias = rel_full.gather(&slots_t, 2)?; // [h,seq,kv]
         let sink = lw.attn_sink.forward(&xn)?.reshape((seq,h))?.permute((1,0))?.contiguous()?; // [h,seq]
 

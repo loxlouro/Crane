@@ -40,11 +40,12 @@ using namespace crane_iq;
 
 enum {
     IQ4_NL = 0, IQ4_XS = 1, IQ2_S = 2, IQ3_XXS = 3, IQ3_S = 4, Q2_0 = 5,
-    Q4_K = 6, Q5_K = 7, Q6_K = 8, IQ2_XS = 9,
+    Q4_K = 6, Q5_K = 7, Q6_K = 8, IQ2_XS = 9, IQ_NVFP4 = 10,
 };
 
 template <int TY> __device__ __forceinline__ int block_values() {
-    return TY == IQ4_NL ? 32 : TY == Q2_0 ? 64 : QK_K;
+    return TY == IQ4_NL ? 32
+                        : (TY == Q2_0 || TY == IQ_NVFP4) ? 64 : QK_K;
 }
 template <int TY> __device__ __forceinline__ int block_bytes() {
     switch (TY) {
@@ -57,6 +58,7 @@ template <int TY> __device__ __forceinline__ int block_bytes() {
     case Q4_K: return 2 + 2 + 12 + QK_K / 2;
     case Q5_K: return 2 + 2 + 12 + QK_K / 8 + QK_K / 2;
     case Q6_K: return QK_K / 2 + QK_K / 4 + QK_K / 16 + 2;
+    case IQ_NVFP4: return 4 + 64 / 2;
     default: return 2 + 64 / 4;  // Q2_0
     }
 }
@@ -65,6 +67,27 @@ __device__ const float kvalues_iq4nl[16] = {
     -127.f, -104.f, -83.f, -65.f, -49.f, -35.f, -22.f, -10.f,
     1.f, 13.f, 25.f, 38.f, 53.f, 69.f, 89.f, 113.f,
 };
+
+// NVFP4: E2M1 values (0, 1, 2, 3, 4, 6, 8, 12 and their negatives), scaled by
+// one unsigned E4M3 factor per 16-value sub-block. Mirrors the CPU reference
+// in `crane-core/src/quantized/iquant.rs` (`KVALUES_MXFP4`, `ue4m3_to_f32`).
+__device__ const float kvalues_mxfp4[16] = {
+    0.f, 1.f, 2.f, 3.f, 4.f, 6.f, 8.f, 12.f,
+    0.f, -1.f, -2.f, -3.f, -4.f, -6.f, -8.f, -12.f,
+};
+
+__device__ __forceinline__ float ue4m3_scale(uint8_t x) {
+    // ggml_ue4m3_to_fp32: 0x00 and 0x7F decode to zero, matching the CPU
+    // reference in `crane-core/src/quantized/iquant.rs`.
+    if (x == 0 || x == 0x7f) {
+        return 0.f;
+    }
+    const int exp = int(x >> 3) & 0xf;
+    const float man = float(x & 0x7);
+    const float raw = exp == 0 ? man * 0.001953125f /* 2^-9 */
+                               : (1.f + man / 8.f) * exp2f(float(exp - 7));
+    return raw * 0.5f;
+}
 
 // Little-endian f16 from 2 bytes, no alignment assumed.
 __device__ __forceinline__ float load_half(const uint8_t * p) {
@@ -101,6 +124,22 @@ template <int TY> __device__ __forceinline__ void decode32(const uint8_t * row, 
 #pragma unroll
         for (int j = 0; j < 32; ++j) {
             w[j] = d * (float((qs[j / 4] >> (2 * (j % 4))) & 3) - 1.f);
+        }
+    } else if (TY == IQ_NVFP4) {
+        // 64-value blocks: four ue4m3 scales, then 32 bytes of E2M1 nibbles
+        // (8 bytes per 16-value sub-block: low nibbles first, then high).
+        // Chunk `c` covers sub-blocks 2*(c%2) and 2*(c%2)+1.
+        const uint8_t * blk = row + size_t(c / 2) * block_bytes<TY>();
+        const int s0 = 2 * (c % 2);
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const float d = ue4m3_scale(blk[s0 + half]);
+            const uint8_t * q = blk + 4 + 8 * (s0 + half);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                w[16 * half + j] = d * kvalues_mxfp4[q[j] & 0xf];
+                w[16 * half + 8 + j] = d * kvalues_mxfp4[q[j] >> 4];
+            }
         }
     } else {
         const uint8_t * blk = row + size_t(c / 8) * block_bytes<TY>();
@@ -330,7 +369,8 @@ __device__ __forceinline__ void iq_dequant_impl(
     IQ_KERNELS(Q2_0, q2_0, T, TNAME)         \
     IQ_KERNELS(Q4_K, q4_k, T, TNAME)         \
     IQ_KERNELS(Q5_K, q5_k, T, TNAME)         \
-    IQ_KERNELS(Q6_K, q6_k, T, TNAME)
+    IQ_KERNELS(Q6_K, q6_k, T, TNAME)         \
+    IQ_KERNELS(IQ_NVFP4, nvfp4, T, TNAME)
 
 IQ_ALL_TYPES(float, f32)
 IQ_ALL_TYPES(half, f16)
