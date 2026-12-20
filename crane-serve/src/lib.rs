@@ -63,6 +63,11 @@ pub struct Args {
     /// Embeddings are cached in this directory after the first startup.
     #[arg(long, default_value = "data/voices", help_heading = "Model")]
     pub voice_dir: std::path::PathBuf,
+    /// Directory of steering control-vector files (UCVG). Client requests may
+    /// reference files only inside this directory by relative path; without
+    /// it, `control_vector` requests are rejected.
+    #[arg(long, help_heading = "Server")]
+    pub steering_dir: Option<std::path::PathBuf>,
     /// Listen address. Default `0.0.0.0` (all interfaces). Use `127.0.0.1`
     /// to restrict to localhost.
     #[arg(long, default_value = "0.0.0.0", help_heading = "Server")]
@@ -214,6 +219,9 @@ pub struct AppState {
     pub duplex_lock: Arc<tokio::sync::Mutex<()>>,
     pub model_path: String,
     pub model_type_name: String,
+    /// Root directory for per-request steering control vectors (UCVG).
+    /// `None` disables client-requested control vectors entirely.
+    pub steering_dir: Option<std::path::PathBuf>,
     /// Active serving mode: `"llm"`, `"vlm"`, `"tts"`, `"asr"`, or `"duplex"`.
     /// Used to phrase error messages for endpoints unavailable in the
     /// current mode.
@@ -2071,6 +2079,7 @@ pub async fn run(mut args: Args) -> Result<()> {
         duplex_tx: duplex_tx_opt,
         duplex_lock: Arc::new(tokio::sync::Mutex::new(())),
         model_path: args.model_path.clone(),
+        steering_dir: args.steering_dir.clone(),
         model_type_name: resolved_type.display_name().to_string(),
         mode,
         dtype_name,
@@ -2448,6 +2457,7 @@ mod auth_middleware_tests {
             duplex_tx: None,
             duplex_lock: Arc::new(tokio::sync::Mutex::new(())),
             model_path: "test".to_string(),
+            steering_dir: None,
             model_type_name: "test".to_string(),
             mode: "llm",
             dtype_name: "f32".to_string(),

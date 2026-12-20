@@ -105,7 +105,7 @@ pub async fn chat_completions(
     // Per-request steering (UCVG groundwork, E1): load and bind the vector
     // here, strictly inside this request's call frame. Nothing global is
     // mutated, so concurrent requests never observe it.
-    let control_vector = resolve_control_vector(&req, &headers)?;
+    let control_vector = resolve_control_vector(&state, &req, &headers).await?;
 
     let response_rx = engine
         .submit(
@@ -196,7 +196,8 @@ pub async fn chat_completions(
 /// [`SteeringApplier`] otherwise. The vector file is loaded per request —
 /// deliberately not cached — so hot reload (E3) falls out for free.
 #[allow(clippy::type_complexity)]
-fn resolve_control_vector(
+async fn resolve_control_vector(
+    state: &AppState,
     req: &ChatCompletionRequest,
     headers: &axum::http::HeaderMap,
 ) -> Result<Option<std::sync::Arc<crane_core::steering::SteeringApplier>>, (
@@ -224,20 +225,53 @@ fn resolve_control_vector(
     let Some(spec) = spec else {
         return Ok(None);
     };
-    let vector = crane_core::steering::SteeringVector::load_json(&spec.path).map_err(|e| {
+    // Security: the path arrives from the client, so it must stay inside the
+    // operator-configured steering directory. Without a configured directory
+    // control vectors are rejected outright — file contents are never read
+    // from arbitrary client-supplied locations.
+    let Some(root) = state.steering_dir.as_deref() else {
+        return Err(make_error(
+            StatusCode::BAD_REQUEST,
+            "control vectors are disabled: server was not started with --steering-dir",
+        ));
+    };
+    let path = crane_core::steering::SteeringVector::confine_path(root, &spec.path).map_err(
+        |e| {
+            tracing::warn!(path = %spec.path, error = %e, "control vector rejected");
+            make_error(
+                StatusCode::BAD_REQUEST,
+                &format!("control vector rejected: {e}"),
+            )
+        },
+    )?;
+    // The file read is blocking disk I/O; keep it off the async runtime's
+    // worker threads. Client-facing errors stay generic — details are logged.
+    let applier = tokio::task::spawn_blocking(move || {
+        crane_core::steering::SteeringVector::load_json(path).map(|v| {
+            let mode = crane_core::steering::SteeringMode::parse(spec.mode.as_deref());
+            std::sync::Arc::new(crane_core::steering::SteeringApplier::new(
+                std::sync::Arc::new(v),
+                mode,
+                spec.strength,
+            ))
+        })
+    })
+    .await
+    .map_err(|e| {
+        tracing::error!("control vector load task panicked: {e}");
+        make_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "control vector load failed",
+        )
+    })?
+    .map_err(|e| {
+        tracing::warn!("control vector load failed: {e}");
         make_error(
             StatusCode::BAD_REQUEST,
-            &format!("failed to load control vector {:?}: {e}", spec.path),
+            "control vector rejected: unreadable or invalid file",
         )
     })?;
-    let mode = crane_core::steering::SteeringMode::parse(spec.mode.as_deref());
-    Ok(Some(std::sync::Arc::new(
-        crane_core::steering::SteeringApplier::new(
-            std::sync::Arc::new(vector),
-            mode,
-            spec.strength,
-        ),
-    )))
+    Ok(Some(applier))
 }
 
 /// `POST /v1/completions` — text completion (no chat template).

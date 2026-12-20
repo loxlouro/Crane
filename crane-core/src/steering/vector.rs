@@ -10,6 +10,13 @@ use super::SteeringError;
 /// Magic string stored in every saved vector file and validated on load.
 pub const FORMAT_TAG: &str = "crane-steering-vector-v1";
 
+/// Largest steering-vector file [`SteeringVector::load_json`] will read.
+pub const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+/// Largest `hidden_size` accepted when parsing a vector file.
+pub const MAX_HIDDEN_SIZE: usize = 65_536;
+/// Largest number of layers accepted when parsing a vector file.
+pub const MAX_LAYERS: usize = 4_096;
+
 /// Per-layer activation-steering directions (UCVG control vector).
 ///
 /// Maps a transformer layer index to a `hidden_size`-long `f32` direction.
@@ -204,6 +211,18 @@ impl SteeringVector {
                 file.format
             )));
         }
+        if file.vector.hidden_size > MAX_HIDDEN_SIZE {
+            return Err(SteeringError::Format(format!(
+                "hidden_size {} exceeds the maximum of {MAX_HIDDEN_SIZE}",
+                file.vector.hidden_size
+            )));
+        }
+        if file.vector.layers.len() > MAX_LAYERS {
+            return Err(SteeringError::Format(format!(
+                "{} layers exceed the maximum of {MAX_LAYERS}",
+                file.vector.layers.len()
+            )));
+        }
         for (layer, v) in &file.vector.layers {
             if v.len() != file.vector.hidden_size {
                 return Err(SteeringError::DimensionMismatch {
@@ -221,15 +240,69 @@ impl SteeringVector {
         Ok(file.vector)
     }
 
-    /// Load a vector saved with [`SteeringVector::save_json`].
+    /// Load a vector saved with [`SteeringVector::save_json`], refusing
+    /// files larger than [`MAX_FILE_BYTES`].
     ///
     /// # Errors
     ///
-    /// I/O or validation failure, wrapped as [`SteeringError::Format`].
+    /// I/O failure, oversized file, or validation failure, wrapped as
+    /// [`SteeringError::Format`].
     pub fn load_json(path: impl AsRef<Path>) -> Result<Self, SteeringError> {
+        let path = path.as_ref();
+        let len = std::fs::metadata(path)
+            .map_err(|e| SteeringError::Format(e.to_string()))?
+            .len();
+        if len > MAX_FILE_BYTES {
+            return Err(SteeringError::Format(format!(
+                "file is {len} bytes, over the {MAX_FILE_BYTES}-byte limit"
+            )));
+        }
         let json =
             std::fs::read_to_string(path).map_err(|e| SteeringError::Format(e.to_string()))?;
         Self::from_json_str(&json)
+    }
+
+    /// Confine a client-supplied relative path under `root`.
+    ///
+    /// Rejects absolute paths, empty paths, and any `..` component, then
+    /// canonicalizes both sides and requires the joined path to stay inside
+    /// the canonicalized root (this also resolves symlinks that would escape).
+    ///
+    /// # Errors
+    ///
+    /// [`SteeringError::Format`] when the path is empty, absolute, escapes
+    /// `root`, or cannot be canonicalized (e.g. it does not exist).
+    pub fn confine_path(root: &Path, relative: &str) -> Result<std::path::PathBuf, SteeringError> {
+        let trimmed = relative.trim();
+        if trimmed.is_empty() {
+            return Err(SteeringError::Format("path is empty".into()));
+        }
+        let rel = Path::new(trimmed);
+        if rel.is_absolute() {
+            return Err(SteeringError::Format(
+                "path must be relative to the server's steering directory".into(),
+            ));
+        }
+        for comp in rel.components() {
+            if matches!(comp, std::path::Component::ParentDir) {
+                return Err(SteeringError::Format(
+                    "path must not contain `..` components".into(),
+                ));
+            }
+        }
+        let canonical_root = root
+            .canonicalize()
+            .map_err(|e| SteeringError::Format(format!("steering dir unavailable: {e}")))?;
+        let joined = root.join(rel);
+        let canonical = joined
+            .canonicalize()
+            .map_err(|_| SteeringError::Format("control vector file not found".into()))?;
+        if !canonical.starts_with(&canonical_root) {
+            return Err(SteeringError::Format(
+                "path escapes the server's steering directory".into(),
+            ));
+        }
+        Ok(canonical)
     }
 }
 
@@ -275,6 +348,53 @@ mod tests {
         let json = r#"{"hidden_size": 4, "layers": {}}"#;
         let err = SteeringVector::from_json_str(json).unwrap_err();
         assert!(matches!(err, SteeringError::Format(_)), "got {err}");
+    }
+
+    #[test]
+    fn load_rejects_oversized_hidden_size() {
+        let json = format!(
+            r#"{{"format": "{FORMAT_TAG}", "hidden_size": {}, "layers": {{}}}}"#,
+            MAX_HIDDEN_SIZE + 1
+        );
+        let err = SteeringVector::from_json_str(&json).unwrap_err();
+        assert!(matches!(err, SteeringError::Format(_)), "got {err}");
+    }
+
+    #[test]
+    fn load_rejects_oversized_file() {
+        let dir = std::env::temp_dir().join("crane-steering-tests");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("oversized.json");
+        std::fs::write(&path, "x".repeat(MAX_FILE_BYTES as usize + 1)).unwrap();
+        let err = SteeringVector::load_json(&path).unwrap_err();
+        assert!(matches!(err, SteeringError::Format(_)), "got {err}");
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn confine_accepts_relative_under_root() {
+        let root = std::env::temp_dir().join("crane-steering-confine");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("vec.json"), "x").unwrap();
+        let p = SteeringVector::confine_path(&root, "vec.json").unwrap();
+        assert!(p.starts_with(root.canonicalize().unwrap()));
+        // A nested path that does not exist is rejected as "not found", not
+        // as an escape, and a nested path that exists is accepted.
+        assert!(SteeringVector::confine_path(&root, "missing/vec.json").is_err());
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/vec.json"), "x").unwrap();
+        let p = SteeringVector::confine_path(&root, "sub/vec.json").unwrap();
+        assert!(p.starts_with(root.canonicalize().unwrap()));
+    }
+
+    #[test]
+    fn confine_rejects_escape_attempts() {
+        let root = std::env::temp_dir().join("crane-steering-confine");
+        std::fs::create_dir_all(&root).unwrap();
+        for bad in ["", "../outside.json", "/etc/passwd", "sub/../../outside.json"] {
+            let err = SteeringVector::confine_path(&root, bad).unwrap_err();
+            assert!(matches!(err, SteeringError::Format(_)), "path {bad:?}: got {err}");
+        }
     }
 
     #[test]
