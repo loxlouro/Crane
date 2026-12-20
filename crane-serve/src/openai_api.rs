@@ -74,6 +74,32 @@ pub struct ChatCompletionRequest {
     /// force triggering it, or restrict which of the offered tools gets
     /// called.
     pub tool_choice: Option<serde_json::Value>,
+    /// Per-request activation steering (UCVG groundwork, E1): path to a
+    /// saved [`crane_core::steering::SteeringVector`] JSON file plus
+    /// strength and mode. Fully request-local — other concurrent requests
+    /// are never affected. Also accepted via the `x-control-vector` header
+    /// (same JSON shape); the body field wins when both are present.
+    pub control_vector: Option<ControlVectorSpec>,
+}
+
+/// Per-request steering configuration. Loaded and validated at request
+/// parse time; a bad path or malformed file is a 400, not a mid-generation
+/// failure.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ControlVectorSpec {
+    /// Path to a steering-vector JSON file
+    /// ([`crane_core::steering::FORMAT_TAG`] format).
+    pub path: String,
+    /// Intervention strength `a`. Mode-dependent meaning: additive scale,
+    /// or the fraction of the parallel component removed in projection mode.
+    #[serde(default = "default_cv_strength")]
+    pub strength: f32,
+    /// `"additive"` (default) or `"projection"`.
+    pub mode: Option<String>,
+}
+
+fn default_cv_strength() -> f32 {
+    1.0
 }
 
 /// A tool the model may call. Only `type: "function"` exists today, and the

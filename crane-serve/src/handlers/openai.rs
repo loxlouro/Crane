@@ -39,6 +39,7 @@ use super::vlm;
 /// engine rejects the request (e.g. its queue is shutting down).
 pub async fn chat_completions(
     State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<ChatCompletionRequest>,
 ) -> Result<Response, (StatusCode, Json<ErrorResponse>)> {
     // If VLM model is loaded, delegate to VLM handler.
@@ -101,6 +102,11 @@ pub async fn chat_completions(
         )
     })?;
 
+    // Per-request steering (UCVG groundwork, E1): load and bind the vector
+    // here, strictly inside this request's call frame. Nothing global is
+    // mutated, so concurrent requests never observe it.
+    let control_vector = resolve_control_vector(&req, &headers)?;
+
     let response_rx = engine
         .submit(
             request_id.clone(),
@@ -118,6 +124,7 @@ pub async fn chat_completions(
                 tool_names: tools.map_or_else(Vec::new, |tools| {
                     tools.iter().map(|t| t.function.name.clone()).collect()
                 }),
+                control_vector,
             },
         )
         .map_err(|e| make_error(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()))?;
@@ -181,6 +188,58 @@ pub async fn chat_completions(
 //  Text Completions
 // ─────────────────────────────────────────────────────────────
 
+
+/// Resolve per-request steering config from the JSON body field and the
+/// `x-control-vector` header (same JSON shape; the body field wins).
+///
+/// Returns `None` when neither is present, an `Arc`-shared
+/// [`SteeringApplier`] otherwise. The vector file is loaded per request —
+/// deliberately not cached — so hot reload (E3) falls out for free.
+#[allow(clippy::type_complexity)]
+fn resolve_control_vector(
+    req: &ChatCompletionRequest,
+    headers: &axum::http::HeaderMap,
+) -> Result<Option<std::sync::Arc<crane_core::steering::SteeringApplier>>, (
+    StatusCode,
+    Json<ErrorResponse>,
+)> {
+    let spec = match (&req.control_vector, headers.get("x-control-vector")) {
+        (Some(spec), _) => Some(spec.clone()),
+        (None, Some(raw)) => {
+            let raw = raw.to_str().map_err(|_| {
+                make_error(
+                    StatusCode::BAD_REQUEST,
+                    "x-control-vector header is not valid UTF-8",
+                )
+            })?;
+            Some(serde_json::from_str(raw).map_err(|e| {
+                make_error(
+                    StatusCode::BAD_REQUEST,
+                    &format!("invalid x-control-vector header JSON: {e}"),
+                )
+            })?)
+        },
+        (None, None) => None,
+    };
+    let Some(spec) = spec else {
+        return Ok(None);
+    };
+    let vector = crane_core::steering::SteeringVector::load_json(&spec.path).map_err(|e| {
+        make_error(
+            StatusCode::BAD_REQUEST,
+            &format!("failed to load control vector {:?}: {e}", spec.path),
+        )
+    })?;
+    let mode = crane_core::steering::SteeringMode::parse(spec.mode.as_deref());
+    Ok(Some(std::sync::Arc::new(
+        crane_core::steering::SteeringApplier::new(
+            std::sync::Arc::new(vector),
+            mode,
+            spec.strength,
+        ),
+    )))
+}
+
 /// `POST /v1/completions` — text completion (no chat template).
 ///
 /// # Errors
@@ -229,8 +288,9 @@ pub async fn completions(
                 eos_token_id: state.eos_token_id.clone(),
                 stop: req.stop.map_or_else(Vec::new, StringOrArray::into_vec),
                 // `/v1/completions` is raw text completion with no chat
-                // template or tool concept.
+                // template, tool concept, or steering header.
                 tool_names: Vec::new(),
+                control_vector: None,
             },
         )
         .map_err(|e| make_error(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()))?;

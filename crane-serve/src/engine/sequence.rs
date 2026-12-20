@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crane_core::{LogitsProcessor, Tensor};
@@ -72,6 +73,14 @@ pub struct Sequence {
     pub frequency_penalty: f32,
     pub presence_penalty: f32,
     pub repeat_last_n: usize,
+
+    // ── activation steering (UCVG groundwork, E1) ──
+    /// This request's steering configuration, if any. `Arc`-shared and
+    /// immutable: carried per sequence so concurrent sequences stay fully
+    /// isolated (no global mutation). Applied in the forward path once
+    /// models expose a per-layer hidden-state hook — see the TODO in
+    /// `engine::InferenceEngine`'s prefill/decode loops.
+    pub control_vector: Option<Arc<crane_core::steering::SteeringApplier>>,
 
     // ── grammar ──
     /// Grammar constraint on what the sampler may produce next (e.g. the
@@ -355,6 +364,7 @@ mod tests {
             max_tokens,
             eos_token_id: vec![eos_token_id],
             grammar: None,
+            control_vector: None,
             stop_sequences: vec![],
             unsent_text: String::new(),
             decode_start: None,

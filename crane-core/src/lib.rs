@@ -35,6 +35,7 @@ pub mod generation;
 pub mod models;
 pub mod ops;
 pub mod quantized;
+pub mod steering;
 pub mod utils;
 
 #[cfg(feature = "onnx")]

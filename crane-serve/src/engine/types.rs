@@ -26,6 +26,11 @@ pub struct EngineRequest {
     /// grammar constraint on the tool-call XML skeleton. Empty when no
     /// tools were offered.
     pub tool_names: Vec<String>,
+    /// Per-request activation steering (UCVG groundwork). `Arc`-shared and
+    /// immutable, so each request carries its own copy with no global state:
+    /// concurrent requests stay isolated. `None` for the vast majority of
+    /// requests, at which point steering is a complete no-op.
+    pub control_vector: Option<Arc<crane_core::steering::SteeringApplier>>,
     /// When [`EngineHandle::submit`] was called, before the request entered
     /// the engine channel.
     pub arrived_at: Instant,
@@ -62,6 +67,8 @@ pub struct GenerationParams {
     /// grammar constraint on the tool-call XML skeleton. Empty when no
     /// tools were offered.
     pub tool_names: Vec<String>,
+    /// Per-request activation steering; see [`EngineRequest::control_vector`].
+    pub control_vector: Option<Arc<crane_core::steering::SteeringApplier>>,
 }
 
 /// A response chunk from the engine to an API handler.
@@ -127,6 +134,7 @@ impl EngineHandle {
                 eos_token_id: params.eos_token_id,
                 stop: params.stop,
                 tool_names: params.tool_names,
+                control_vector: params.control_vector,
                 arrived_at,
                 response_tx,
             })
@@ -175,6 +183,7 @@ mod tests {
                 eos_token_id: vec![0],
                 stop: vec![],
                 tool_names: vec![],
+                control_vector: None,
             },
         );
         assert!(rx.is_ok());
@@ -199,6 +208,7 @@ mod tests {
                     eos_token_id: vec![0],
                     stop: vec![],
                     tool_names: vec![],
+                    control_vector: None,
                 },
             )
             .unwrap();
@@ -228,6 +238,7 @@ mod tests {
                 eos_token_id: vec![0],
                 stop: vec![],
                 tool_names: vec![],
+                control_vector: None,
             },
         );
         assert!(result.is_err());
@@ -254,6 +265,7 @@ mod tests {
                 eos_token_id: vec![0],
                 stop: vec![],
                 tool_names: vec![],
+                control_vector: None,
             },
         );
         assert!(result.is_err());
@@ -343,6 +355,7 @@ mod tests {
                     eos_token_id: vec![2],
                     stop: vec![],
                     tool_names: vec![],
+                    control_vector: None,
                 },
             )
             .unwrap();

@@ -944,6 +944,7 @@ impl InferenceEngine {
             presence_penalty: req.presence_penalty,
             repeat_last_n: 64,
             stop_sequences: req.stop,
+            control_vector: req.control_vector.clone(),
             unsent_text: String::new(),
             decode_start: None,
             created_at: req.arrived_at,
@@ -1204,6 +1205,21 @@ impl InferenceEngine {
             let chunk_end = (processed + PREFILL_CHUNK_SIZE).min(step_end);
             let chunk = &input_ids[processed..chunk_end];
             let chunk_start_pos = start_pos + processed;
+            // ── Activation steering (UCVG slice 1, E1 groundwork): NOT yet
+            // applied here. The per-request `SteeringApplier` is fully
+            // plumbed request → `Sequence` (`seq.control_vector`) and
+            // isolated per sequence, but model forward passes do not yet
+            // expose a per-layer hidden-state mutation point.
+            //
+            // TODO(steering): wire application into the forward pass:
+            //   1. Give `ModelOps::forward_step` (and each model impl) an
+            //      optional `steering: Option<&SteeringApplier>` parameter,
+            //      defaulting to `None` (a strict no-op when unused).
+            //   2. Inside each transformer block, after the residual add and
+            //      before the next block, call
+            //      `steering.apply_layer(layer_idx, &mut hidden_row)`.
+            //   3. Pass `seq.control_vector.as_ref()` at both prefill
+            //      (here) and decode call sites below.
             logits = match self.model.forward_step(chunk, chunk_start_pos) {
                 Ok(l) => Some(l),
                 Err(e) => {
@@ -1271,6 +1287,21 @@ impl InferenceEngine {
         if processed < prompt_len {
             let chunk = &input_ids[processed..prompt_len];
             let chunk_start_pos = start_pos + processed;
+            // ── Activation steering (UCVG slice 1, E1 groundwork): NOT yet
+            // applied here. The per-request `SteeringApplier` is fully
+            // plumbed request → `Sequence` (`seq.control_vector`) and
+            // isolated per sequence, but model forward passes do not yet
+            // expose a per-layer hidden-state mutation point.
+            //
+            // TODO(steering): wire application into the forward pass:
+            //   1. Give `ModelOps::forward_step` (and each model impl) an
+            //      optional `steering: Option<&SteeringApplier>` parameter,
+            //      defaulting to `None` (a strict no-op when unused).
+            //   2. Inside each transformer block, after the residual add and
+            //      before the next block, call
+            //      `steering.apply_layer(layer_idx, &mut hidden_row)`.
+            //   3. Pass `seq.control_vector.as_ref()` at both prefill
+            //      (here) and decode call sites below.
             logits = match self.model.forward_step(chunk, chunk_start_pos) {
                 Ok(l) => Some(l),
                 Err(e) => {
@@ -2341,6 +2372,7 @@ mod interleave_tests {
             eos_token_id: vec![],
             stop: vec![],
             tool_names: vec![],
+            control_vector: None,
             arrived_at: Instant::now(),
             response_tx: tx,
         });
